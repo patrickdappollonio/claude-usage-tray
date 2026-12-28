@@ -38,7 +38,7 @@ pub struct AppUsage {
 }
 
 impl AppUsage {
-    pub fn as_of(mut self, now: jiff::Timestamp) -> Self {
+    pub fn with_resets_applied(mut self, now: jiff::Timestamp) -> Self {
         for metric in self
             .session
             .iter_mut()
@@ -104,7 +104,7 @@ pub fn parse_app_cache(body: &str, now: jiff::Timestamp) -> Option<AppUsage> {
             scoped,
             fetched_at,
         }
-        .as_of(now),
+        .with_resets_applied(now),
     )
 }
 

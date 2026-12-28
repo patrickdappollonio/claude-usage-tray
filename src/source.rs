@@ -403,7 +403,11 @@ fn read_profile_usage(
     } else {
         hook
     };
-    merge_snapshot(local, Some(report.usage.clone().as_of(now)), now)
+    merge_snapshot(
+        local,
+        Some(report.usage.clone().with_resets_applied(now)),
+        now,
+    )
 }
 
 /// Turns one reading per profile into the snapshot the tray shows.

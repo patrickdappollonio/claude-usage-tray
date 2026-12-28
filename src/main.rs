@@ -1056,7 +1056,7 @@ enum PostRead {
     /// No toast: a timer tick, or an action that already emitted its own.
     Silent,
     /// "Check for new data": report whether the cache moved forward.
-    RefreshToast(Option<source::UsageSnapshot>),
+    RefreshToast(Option<Box<source::UsageSnapshot>>),
     /// A left-click: report a worded summary of current usage.
     StatusToast,
 }
@@ -1261,7 +1261,7 @@ fn poll_loop(
                     cli_report = report;
                 }
                 match manual_refresh_from.take() {
-                    Some(before) => PostRead::RefreshToast(Some(before)),
+                    Some(before) => PostRead::RefreshToast(Some(Box::new(before))),
                     None => PostRead::Silent,
                 }
             }
@@ -1318,7 +1318,7 @@ fn poll_loop(
         match post_read {
             PostRead::RefreshToast(before) => {
                 notify_refresh(&ui::refresh_message(
-                    before.as_ref().unwrap_or(&snapshot),
+                    before.as_deref().unwrap_or(&snapshot),
                     &next,
                     Timestamp::now(),
                 ));
