@@ -29,12 +29,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Messages the tray sends to the poll loop in `main.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Wake {
-    /// Re-read the cache immediately because the *user* asked via the menu's
-    /// "Check for new data" item. This is the only wake reason that produces
-    /// a refresh notification (which says whether the cache moved forward).
+    /// The user selected "Check for new data".
     Refresh,
+    CliRefreshed(Option<crate::cli_refresh::Report>),
+    CliRefreshChanged,
     /// Left-click: re-read the cache (cheap, no "did it change" toast) and
     /// show a transient, worded summary of the current usage instead.
     ShowStatus,
@@ -280,11 +280,7 @@ fn short_metrics(snapshot: &UsageSnapshot) -> String {
     }
 }
 
-/// Body of the notification shown after a *user-initiated* refresh.
-///
-/// Pure so the three outcomes are unit-testable: the cache moved forward, it
-/// didn't, or there is no cache at all. Timer-driven polls never call this —
-/// see the poll loop in `main.rs`.
+/// Body of the notification shown after a manual refresh.
 pub fn refresh_message(
     previous: &UsageSnapshot,
     current: &UsageSnapshot,
@@ -296,10 +292,7 @@ pub fn refresh_message(
     if current.state == SnapshotState::Missing {
         return "No data — install the statusline hook".to_string();
     }
-    // `written_at` is the hook's own timestamp, so a change in it is the only
-    // reliable evidence that Claude Code reported something new; percentages
-    // can legitimately stay identical between two real reports.
-    if current.written_at.is_some() && current.written_at != previous.written_at {
+    if has_new_usage(Some(previous), current) {
         return format!("Updated — {}", short_metrics(current));
     }
     match current.written_at {
@@ -312,6 +305,15 @@ pub fn refresh_message(
                 .to_string()
         }
     }
+}
+
+fn has_new_usage(previous: Option<&UsageSnapshot>, current: &UsageSnapshot) -> bool {
+    (current.written_at.is_some() && current.written_at != previous.and_then(|s| s.written_at))
+        || (current.weekly_fetched_at.is_some()
+            && current.weekly_fetched_at != previous.and_then(|s| s.weekly_fetched_at))
+        || (!current.scoped.is_empty()
+            && current.scoped_fetched_at.is_some()
+            && current.scoped_fetched_at != previous.and_then(|s| s.scoped_fetched_at))
 }
 
 /// [`refresh_message`] with more than one profile: names every profile that
@@ -330,15 +332,12 @@ fn profiles_refresh_message(
             .profiles
             .iter()
             .find(|profile| profile.name == name)
-            .and_then(|profile| profile.snapshot.written_at)
+            .map(|profile| &profile.snapshot)
     };
     let updated: Vec<String> = current
         .profiles
         .iter()
-        .filter(|profile| {
-            profile.snapshot.written_at.is_some()
-                && profile.snapshot.written_at != before(&profile.name)
-        })
+        .filter(|profile| has_new_usage(before(&profile.name), &profile.snapshot))
         .map(|profile| format!("{}: {}", profile.name, short_metrics(&profile.snapshot)))
         .collect();
     if !updated.is_empty() {
@@ -1605,16 +1604,12 @@ impl TrayCore {
         self.apply_notify_change();
     }
 
-    /// Checkbox handler for the update check. Switching it off stops the next
-    /// scheduled check (the checker thread re-reads the shared flag before
-    /// every request) but deliberately leaves an already-found update on the
-    /// menu: hiding a result the user has already been shown would look like a
-    /// bug, and the row is one click away from being acted on.
     fn toggle_cli_refresh(&mut self) {
         let enabled = !self.settings.config.cli_refresh;
         self.settings.config.cli_refresh = enabled;
         config::save(&self.settings.config);
         self.settings.cli_refresh.store(enabled, Ordering::Relaxed);
+        self.send(Wake::CliRefreshChanged);
     }
 
     fn toggle_check_updates(&mut self) {
@@ -2360,6 +2355,47 @@ mod tests {
             refresh_message(&before, &after, ts(BASE)),
             "Updated — Session 7%, Weekly 28%"
         );
+    }
+
+    #[test]
+    fn refresh_message_reports_a_new_scoped_reading_with_an_unchanged_hook() {
+        let before = full(SnapshotState::Fresh, BASE - 10, 7.0, 28.0);
+        let mut after = before.clone();
+        after.scoped_fetched_at = Some(ts(BASE - 20));
+        after.scoped.push(crate::appcache::ScopedMetric {
+            name: "Fable".to_string(),
+            metric: metric(Some(71.0), Some(BASE + 1000)),
+        });
+        assert!(refresh_message(&before, &after, ts(BASE)).starts_with("Updated — "));
+    }
+
+    #[test]
+    fn refresh_message_reports_a_weekly_reading_behind_a_newer_session_hook() {
+        let mut before = full(SnapshotState::Fresh, BASE - 10, 64.0, 0.0);
+        before.weekly = None;
+        let usage = crate::appcache::AppUsage {
+            weekly: Some(metric(Some(47.0), Some(BASE + 1000))),
+            fetched_at: Some(ts(BASE - 20)),
+            ..Default::default()
+        };
+        let after = crate::source::merge_snapshot(before.clone(), Some(usage.clone()), ts(BASE));
+        assert_eq!(
+            refresh_message(&before, &after, ts(BASE)),
+            "Updated — Session 64%, Weekly 47%"
+        );
+        let older = crate::source::merge_snapshot(
+            before,
+            Some(crate::appcache::AppUsage {
+                fetched_at: Some(ts(BASE - 30)),
+                ..usage
+            }),
+            ts(BASE),
+        );
+        assert_eq!(
+            refresh_message(&older, &after, ts(BASE)),
+            "Updated — Session 64%, Weekly 47%"
+        );
+        assert!(refresh_message(&after, &after, ts(BASE)).starts_with("No new data"));
     }
 
     #[test]

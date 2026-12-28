@@ -43,25 +43,17 @@ pub struct RateLimits {
     pub weekly: Option<Metric>,
 }
 
-/// A point-in-time read of the tray's usage sources. Historically this was
-/// the statusline cache alone; it can now also be the merge of that cache
-/// with Claude Code's own `cachedUsageUtilization` blob (see
-/// [`merge_snapshot`] and `appcache.rs`).
+/// Usage from the statusline, Claude Code's cache, and the latest CLI report.
 #[derive(Clone, Debug, Default)]
 pub struct UsageSnapshot {
     pub session: Option<Metric>,
     pub weekly: Option<Metric>,
-    /// Per-model weekly buckets ("Fable at 71%"). Only the app cache carries
-    /// these — a hook-only snapshot always has an empty list.
+    pub weekly_fetched_at: Option<jiff::Timestamp>,
+    /// Per-model weekly buckets, carried only by the app cache or CLI report.
     pub scoped: Vec<crate::appcache::ScopedMetric>,
-    /// When Claude Code fetched the app-cache blob the `scoped` rows came
-    /// from. Carried separately from `written_at` because the scoped rows can
-    /// be older than the winning session/weekly source, and the menu says so.
+    /// The scoped buckets can be older than the winning session/weekly source.
     pub scoped_fetched_at: Option<jiff::Timestamp>,
-    /// When the winning source last reported — the statusline cache file's
-    /// mtime, or the app cache's `fetchedAtMs`, whichever won the merge. The
-    /// name is kept because that is still exactly what it means to every
-    /// reader ("Updated 3 min ago", "Last updated 12 h ago").
+    /// Timestamp of the winning usage source.
     pub written_at: Option<jiff::Timestamp>,
     pub state: SnapshotState,
     /// Whether the statusline hook's cache file was missing or unparseable.
@@ -248,21 +240,7 @@ pub fn cache_mtime(path: &Path) -> Option<jiff::Timestamp> {
     let modified = std::fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()?;
-    let secs = match modified.duration_since(std::time::UNIX_EPOCH) {
-        Ok(since) => i64::try_from(since.as_secs()).ok()?,
-        // A pre-1970 mtime is nonsense in practice, but it must not panic.
-        Err(before) => -i64::try_from(before.duration().as_secs()).ok()?,
-    };
-    jiff::Timestamp::from_second(secs).ok()
-}
-
-/// When the statusline hook last wrote, across every profile: the most
-/// recent sign that Claude Code is in use on this machine.
-pub fn latest_hook_activity(profiles: &[crate::profiles::Profile]) -> Option<jiff::Timestamp> {
-    profiles
-        .iter()
-        .filter_map(|profile| cache_mtime(&profile.cache_path))
-        .max()
+    jiff::Timestamp::try_from(modified).ok()
 }
 
 /// Reads and parses the cache file at `path`. Never panics: any I/O error
@@ -374,6 +352,7 @@ pub fn fake_snapshot(
                 }]
             })
             .unwrap_or_default(),
+        weekly_fetched_at: written_at,
         scoped_fetched_at: written_at,
         written_at,
         state: classify(written_at, now),
@@ -381,20 +360,10 @@ pub fn fake_snapshot(
     }
 }
 
-/// The read the tray actually polls. Probes `kayfabe_path` first (a cheap
-/// stat + read on every poll tick, so no state to go stale across the process
-/// lifetime):
-///
-/// * kayfabe file absent → the real path: for each profile, the statusline
-///   hook cache ([`read_snapshot`]) merged with Claude Code's `.claude.json`
-///   usage blob via [`merge_snapshot`], then combined via
-///   [`combine_profiles`].
-/// * kayfabe file present and readable → its contents go through
-///   [`fake_snapshot`] and *become* the snapshot, both real sources ignored.
-/// * kayfabe file present but unreadable (permissions, race, etc.) →
-///   `Missing`, same as a missing real cache would be.
+/// A readable kayfabe fixture replaces the real profile readings.
 pub fn read_merged_or_kayfabe(
     profiles: &[crate::profiles::Profile],
+    report: Option<&crate::cli_refresh::Report>,
     follows: &crate::config::IconFollows,
     kayfabe_path: &Path,
     now: jiff::Timestamp,
@@ -407,17 +376,38 @@ pub fn read_merged_or_kayfabe(
                 .map(|profile| ProfileUsage {
                     name: profile.name.clone(),
                     on_icon: false,
-                    snapshot: merge_snapshot(
-                        read_snapshot(&profile.cache_path, now),
-                        crate::appcache::read_app_usage(&profile.app_cache_path, now),
-                        now,
-                    ),
+                    snapshot: read_profile_usage(profile, report, now),
                 })
                 .collect();
             combine_profiles(readings, follows)
         }
         Err(_) => UsageSnapshot::missing(),
     }
+}
+
+fn read_profile_usage(
+    profile: &crate::profiles::Profile,
+    report: Option<&crate::cli_refresh::Report>,
+    now: jiff::Timestamp,
+) -> UsageSnapshot {
+    let hook = read_snapshot(&profile.cache_path, now);
+    let cache = crate::appcache::read_app_usage(&profile.app_cache_path, now);
+    let Some(report) = report
+        .filter(|report| report.config_dir == profile.config_dir)
+        .filter(|report| report.usage.fetched_at >= cache.as_ref().and_then(|app| app.fetched_at))
+    else {
+        return merge_snapshot(hook, cache, now);
+    };
+    let local = if report.usage.weekly.is_none() {
+        merge_snapshot(hook, cache, now)
+    } else {
+        hook
+    };
+    merge_snapshot(
+        local,
+        Some(report.usage.clone().with_resets_applied(now)),
+        now,
+    )
 }
 
 /// Turns one reading per profile into the snapshot the tray shows.
@@ -497,20 +487,8 @@ fn peak_percent(snapshot: &UsageSnapshot) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
-/// Merges the statusline-hook snapshot with Claude Code's own app-cache
-/// usage blob into the one snapshot the tray displays.
-///
-/// The rule, agreed with the user: freshest source wins, per metric.
-///
-/// * `session`/`weekly`: taken from whichever source reported more recently
-///   (hook mtime vs `fetchedAtMs`); a metric the winner lacks falls back to
-///   the other source rather than disappearing.
-/// * `scoped` (the per-model "Fable" buckets): always from the app cache —
-///   the hook never carries them, so "newest wins" would silently drop them
-///   whenever the hook is fresher, which is nearly always.
-/// * `written_at`/`state`: the winning source's timestamp, classified by the
-///   same staleness rule as before.
-/// * "No data" only when neither source yields anything.
+/// The newest source wins for session and weekly usage. The app cache or
+/// structured CLI report supplies scoped limits, which the hook omits.
 pub fn merge_snapshot(
     hook: UsageSnapshot,
     app: Option<crate::appcache::AppUsage>,
@@ -519,7 +497,7 @@ pub fn merge_snapshot(
     let Some(app) = app else {
         return hook;
     };
-    let hook_missing = hook.state == SnapshotState::Missing;
+    let hook_missing = hook.hook_missing || hook.state == SnapshotState::Missing;
 
     // An undated app cache can't win a freshness contest, but a dated one
     // beats a hook with no known mtime: data of known age over data of none.
@@ -538,22 +516,29 @@ pub fn merge_snapshot(
             winner.or(loser)
         }
     };
-    let (session, weekly, written_at) = if app_newer {
+    let (session, written_at) = if app_newer {
         (
             pick_session(app.session, app.weekly.is_some(), hook.session),
-            app.weekly.or(hook.weekly),
             app.fetched_at,
         )
     } else {
         (
             pick_session(hook.session, hook.weekly.is_some(), app.session),
-            hook.weekly.or(app.weekly),
             hook.written_at.or(app.fetched_at),
         )
     };
-
-    let no_data_at_all =
-        hook_missing && session.is_none() && weekly.is_none() && app.scoped.is_empty();
+    let (weekly, weekly_fetched_at) =
+        if app.weekly.is_some() && (app_newer || hook.weekly.is_none()) {
+            (app.weekly, app.fetched_at)
+        } else {
+            (hook.weekly, hook.weekly_fetched_at)
+        };
+    let (scoped, scoped_fetched_at) = if app.scoped.is_empty() {
+        (hook.scoped, hook.scoped_fetched_at)
+    } else {
+        (app.scoped, app.fetched_at)
+    };
+    let no_data_at_all = hook_missing && session.is_none() && weekly.is_none() && scoped.is_empty();
     let state = if no_data_at_all {
         SnapshotState::Missing
     } else {
@@ -563,8 +548,9 @@ pub fn merge_snapshot(
     UsageSnapshot {
         session,
         weekly,
-        scoped: app.scoped,
-        scoped_fetched_at: app.fetched_at,
+        weekly_fetched_at,
+        scoped,
+        scoped_fetched_at,
         written_at,
         state,
         hook_missing,
@@ -598,6 +584,7 @@ pub fn snapshot_from(
     };
     UsageSnapshot {
         session: limits.session,
+        weekly_fetched_at: limits.weekly.as_ref().and(written_at),
         weekly: limits.weekly,
         written_at,
         state: classify(written_at, now),
@@ -884,32 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn latest_hook_activity_is_the_newest_hook_write_across_profiles() {
-        let temp = TempDir::new("hook-activity");
-        let mut profiles = Vec::new();
-        for (name, mtime) in [("a", 1_700_000_000), ("b", 1_700_000_900)] {
-            let dir = temp.path().join(name);
-            std::fs::create_dir_all(&dir).expect("create profile dir");
-            let cache = dir.join("usage-tray-statusline.json");
-            std::fs::write(&cache, "{}").expect("write cache");
-            crate::testutil::set_mtime(&cache, mtime);
-            profiles.push(profile(&cache, &dir.join(".claude.json")));
-        }
-        // A profile whose hook never wrote contributes nothing.
-        let silent = temp.path().join("c");
-        profiles.push(profile(
-            &silent.join("usage-tray-statusline.json"),
-            &silent.join(".claude.json"),
-        ));
-
-        assert_eq!(
-            latest_hook_activity(&profiles).map(|at| at.as_second()),
-            Some(1_700_000_900)
-        );
-        assert_eq!(latest_hook_activity(&[]), None);
-    }
-
-    #[test]
     fn with_claude_path_adds_the_note_and_keeps_the_payload() {
         let body = br#"{"rate_limits":{"five_hour":{"used_percentage":42}},"model":"opus"}"#;
         let noted = with_claude_path(body, Some(Path::new("/home/someone/.local/bin/claude")));
@@ -1066,6 +1027,7 @@ mod tests {
         .expect("write app cache");
         let snap = read_merged_or_kayfabe(
             &[profile(&hook_path, &app_path)],
+            None,
             &crate::config::IconFollows::Recent,
             &temp.path().join("kayfabe.json"),
             jiff::Timestamp::now(),
@@ -1099,6 +1061,7 @@ mod tests {
                 profile(&old, &old.with_extension("no-app-cache")),
                 profile(&new, &new.with_extension("no-app-cache")),
             ],
+            None,
             &crate::config::IconFollows::Recent,
             &temp.path().join("kayfabe.json"),
             ts(1_700_000_305),
@@ -1107,6 +1070,105 @@ mod tests {
         assert_eq!(snap.written_at, Some(ts(1_700_000_300)));
         let names: Vec<&str> = snap.profiles.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec![".claude", "custom"]);
+    }
+
+    #[test]
+    fn cli_report_stays_in_its_profile_and_preserves_fresher_hook_data() {
+        let temp = TempDir::new("cli-report-profile");
+        let default_dir = temp.path().join(".claude");
+        let custom_dir = temp.path().join("custom");
+        std::fs::create_dir_all(&default_dir).expect("create default dir");
+        std::fs::create_dir_all(&custom_dir).expect("create custom dir");
+        let hook = r#"{"rate_limits":{"five_hour":{"used_percentage":64}}}"#;
+        let custom_hook =
+            write_with_mtime(&custom_dir, CACHE_FILE_NAME, hook, (MERGE_NOW - 10) as u64);
+        let hook_mtime = std::fs::metadata(&custom_hook)
+            .expect("hook metadata")
+            .modified()
+            .expect("hook mtime")
+            + std::time::Duration::from_millis(500);
+        std::fs::File::options()
+            .write(true)
+            .open(&custom_hook)
+            .expect("open hook cache")
+            .set_modified(hook_mtime)
+            .expect("set subsecond hook mtime");
+        let profiles = [
+            profile(
+                &default_dir.join(CACHE_FILE_NAME),
+                &default_dir.join(".claude.json"),
+            ),
+            profile(&custom_hook, &custom_dir.join(".claude.json")),
+        ];
+        let mut usage = app_usage(MERGE_NOW - 10, 11.0, 47.0);
+        usage.fetched_at = jiff::Timestamp::from_millisecond((MERGE_NOW - 10) * 1000 + 100).ok();
+        usage.scoped[0].metric.resets_at = Some(ts(MERGE_NOW + 5));
+        let report = crate::cli_refresh::Report {
+            config_dir: custom_dir,
+            usage,
+        };
+        let read_at = |now| {
+            read_merged_or_kayfabe(
+                &profiles,
+                Some(&report),
+                &crate::config::IconFollows::Recent,
+                &temp.path().join("kayfabe.json"),
+                ts(now),
+            )
+        };
+        let snap = read_at(MERGE_NOW);
+        assert_eq!(snap.profiles[0].snapshot.state, SnapshotState::Missing);
+        assert_eq!(
+            snap.session.as_ref().and_then(|metric| metric.percent),
+            Some(64.0)
+        );
+        assert_eq!(
+            snap.weekly.as_ref().and_then(|metric| metric.percent),
+            Some(47.0)
+        );
+        assert_eq!(snap.scoped[0].metric.percent, Some(71.0));
+        assert_eq!(read_at(MERGE_NOW + 6).scoped[0].metric.percent, Some(0.0));
+    }
+
+    #[test]
+    fn session_only_cli_report_keeps_cached_weekly_limits_and_their_age() {
+        let temp = TempDir::new("cli-report-weekly");
+        let dir = temp.path();
+        let cache = dir.join(".claude.json");
+        std::fs::write(
+            &cache,
+            include_str!("../tests/fixtures/appcache/valid_full.json"),
+        )
+        .expect("write app cache");
+        let profile = profile(&dir.join(CACHE_FILE_NAME), &cache);
+        let fetched_at =
+            jiff::Timestamp::from_millisecond(1_786_841_753_450).expect("fixture time");
+        let now = ts(fetched_at.as_second() + 60);
+        let report = crate::cli_refresh::Report {
+            config_dir: profile.config_dir.clone(),
+            usage: crate::appcache::AppUsage {
+                session: Some(Metric {
+                    percent: Some(19.0),
+                    resets_at: None,
+                }),
+                fetched_at: Some(now),
+                ..Default::default()
+            },
+        };
+        let snap = read_merged_or_kayfabe(
+            &[profile],
+            Some(&report),
+            &crate::config::IconFollows::Recent,
+            &dir.join("kayfabe.json"),
+            now,
+        );
+        assert_eq!(session_of(&snap), Some(19.0));
+        assert_eq!(snap.weekly.and_then(|metric| metric.percent), Some(47.0));
+        assert_eq!(snap.weekly_fetched_at, Some(fetched_at));
+        assert_eq!(snap.scoped[0].metric.percent, Some(71.0));
+        assert_eq!(snap.scoped_fetched_at, Some(fetched_at));
+        assert_eq!(snap.written_at, Some(now));
+        assert!(snap.hook_missing);
     }
 
     fn reading(name: &str, snapshot: UsageSnapshot) -> ProfileUsage {
@@ -1224,6 +1286,7 @@ mod tests {
                 &cache_path_in(temp.path()),
                 &temp.path().join(".claude.json"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe,
             jiff::Timestamp::now(),
@@ -1629,6 +1692,7 @@ mod tests {
                 &cache_path,
                 &cache_path.with_extension("no-app-cache"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe_path,
             ts(1_700_000_005),
@@ -1638,6 +1702,7 @@ mod tests {
                 &cache_path,
                 &cache_path.with_extension("no-app-cache"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe_path,
             ts(1_700_000_305),
@@ -1674,6 +1739,7 @@ mod tests {
                 &cache_path,
                 &cache_path.with_extension("no-app-cache"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe_path,
             ts(1_700_000_000 + 5),
@@ -1696,6 +1762,7 @@ mod tests {
                 &cache_path,
                 &cache_path.with_extension("no-app-cache"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe_path,
             now,
@@ -1717,6 +1784,7 @@ mod tests {
                 &cache_path,
                 &cache_path.with_extension("no-app-cache"),
             )],
+            None,
             &crate::config::IconFollows::Recent,
             &kayfabe_path,
             ts(1_700_000_000 + 5),

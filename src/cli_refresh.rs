@@ -1,71 +1,68 @@
-//! Optional periodic refresh of Claude Code's usage blob via the CLI itself.
-//!
-//! The `.claude.json` usage blob (see `appcache.rs`) only refreshes when
-//! Claude Code decides to fetch `/api/oauth/usage` — typically when someone
-//! opens `/usage`. Left alone it can sit for many hours, and the per-model
-//! weekly rows go stale with it. Running `claude -p "/usage"` headlessly
-//! refreshes it as a side effect: the official client, the user's normal
-//! login, zero tokens consumed, a few seconds of wall clock.
-//!
-//! This module decides *when* that is worth doing (pure, tested) and does it
-//! (a detached thread around a child process). The `cli_refresh` config flag
-//! gates the whole thing, and the cadence is bounded both by the blob's own
-//! `fetchedAtMs` and by when we last *tried* — so a broken or missing
-//! `claude` binary is re-attempted at that cadence, not on every 5-second poll
-//! tick. The cadence is ten minutes while Claude Code is in use on this
-//! machine and an hour otherwise; see [`should_refresh`].
-//!
-//! Finding `claude` is its own small problem: see [`resolve`].
+//! Scheduled `/usage` refresh through the user's Claude Code CLI.
 
+use jiff::Timestamp;
 use std::ffi::OsStr;
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-/// How old the blob may get, and the minimum spacing between attempts, while
-/// nothing suggests it is behind. One hour: negligible load, and still enough
-/// to pick up usage from the account's other machines.
-pub const IDLE_REFRESH_SECS: i64 = 3600;
+use crate::appcache::AppUsage;
 
-/// The same, while Claude Code is in use on this machine. Ten minutes keeps
-/// the per-model rows close to the session and weekly ones, which the
-/// statusline hook updates live.
-pub const ACTIVE_REFRESH_SECS: i64 = 600;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(120);
+const PROCESS_POLL: Duration = Duration::from_millis(100);
 
-/// Whether the poll loop should kick off a refresh now.
-///
-/// `fetched_at` is the blob's own `fetchedAtMs` (None: no blob at all);
-/// `last_activity` is when the statusline hook last reported (None: never);
-/// `last_attempt` is when this process last spawned the CLI (None: never).
-///
-/// The hook having reported *since* the blob was fetched is what counts as
-/// "in use": usage has happened that the blob cannot contain. That also gives
-/// a session's last few minutes one final fast refresh after it ends, before
-/// the cadence drops back to hourly.
-pub fn should_refresh(
-    enabled: bool,
-    fetched_at: Option<jiff::Timestamp>,
-    last_activity: Option<jiff::Timestamp>,
-    last_attempt: Option<jiff::Timestamp>,
-    now: jiff::Timestamp,
-) -> bool {
-    if !enabled {
-        return false;
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub config_dir: PathBuf,
+    pub usage: AppUsage,
+}
+
+#[derive(Default)]
+pub struct Schedule {
+    last_attempt: Option<Instant>,
+    running: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Start,
+    InProgress,
+    Skip,
+}
+
+impl Schedule {
+    pub fn request(&mut self, enabled: bool, manual: bool, now: Instant) -> Request {
+        if !enabled {
+            return Request::Skip;
+        }
+        if self.running {
+            return Request::InProgress;
+        }
+        if manual || self.until_due(now) == Some(Duration::ZERO) {
+            self.last_attempt = Some(now);
+            self.running = true;
+            return Request::Start;
+        }
+        Request::Skip
     }
-    let behind = match (last_activity, fetched_at) {
-        (Some(activity), Some(fetched)) => activity > fetched,
-        _ => false,
-    };
-    let wait = if behind {
-        ACTIVE_REFRESH_SECS
-    } else {
-        IDLE_REFRESH_SECS
-    };
-    // A future-dated stamp (clock skew) simply fails the "older than" test,
-    // which is the safe reading.
-    let older_than_wait = |at: Option<jiff::Timestamp>| match at {
-        Some(at) => now.as_second() - at.as_second() > wait,
-        None => true,
-    };
-    older_than_wait(fetched_at) && older_than_wait(last_attempt)
+
+    pub fn until_due(&self, now: Instant) -> Option<Duration> {
+        (!self.running).then(|| {
+            self.last_attempt.map_or(Duration::ZERO, |last| {
+                REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            })
+        })
+    }
+
+    pub fn complete(&mut self) {
+        self.running = false;
+    }
 }
 
 /// Directories where a `claude` binary commonly lives, relative to the home
@@ -150,157 +147,295 @@ pub fn resolve(
     Some((claude, dirs))
 }
 
-/// Spawns `claude -p "/usage"` detached and returns immediately. The child's
-/// output is discarded — the write it makes to `.claude.json` is the entire
-/// point, and the next poll tick picks that up. Failures are silent by
-/// design: the tray must keep working on machines where `claude` is not
-/// installed, and [`should_refresh`]'s attempt-spacing already prevents retry
-/// storms.
-pub fn spawn_refresh(recorded: Option<PathBuf>) {
+pub fn spawn_refresh(enabled: Arc<AtomicBool>, done: impl FnOnce(Option<Report>) + Send + 'static) {
     std::thread::spawn(move || {
-        let home = dirs::home_dir();
-        let dirs = search_dirs(std::env::var_os("PATH").as_deref(), home.as_deref());
-        let Some((claude, dirs)) = resolve(recorded, dirs) else {
-            return;
-        };
-        let mut command = std::process::Command::new(claude);
-        if let Ok(path) = std::env::join_paths(&dirs) {
+        done(refresh(&enabled));
+    });
+}
+
+fn refresh(enabled: &AtomicBool) -> Option<Report> {
+    let discovery = crate::profiles::discover();
+    let primary = discovery.profiles.first()?;
+    let home = dirs::home_dir();
+    let dirs = search_dirs(std::env::var_os("PATH").as_deref(), home.as_deref());
+    let recorded = crate::source::recorded_claude_path(&discovery.profiles);
+    let (claude, dirs) = resolve(recorded, dirs)?;
+    let path = std::env::join_paths(dirs).ok();
+    let usage = run_refresh(
+        &claude,
+        path.as_deref(),
+        home.as_deref().unwrap_or(Path::new("/")),
+        || enabled.load(Ordering::Relaxed),
+    )?;
+    Some(Report {
+        config_dir: primary.config_dir.clone(),
+        usage,
+    })
+}
+
+fn run_refresh(
+    claude: &Path,
+    path: Option<&OsStr>,
+    home: &Path,
+    enabled: impl Fn() -> bool,
+) -> Option<AppUsage> {
+    // A relative profile is resolved before the child changes to the home directory.
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| std::path::absolute(dir).ok());
+    let command = || {
+        if !enabled() {
+            return None;
+        }
+        let mut command = Command::new(claude);
+        if let Some(path) = path {
             command.env("PATH", path);
         }
-        let Ok(mut child) = command
+        if let Some(config_dir) = &config_dir {
+            command.env("CLAUDE_CONFIG_DIR", config_dir);
+        }
+        command
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        Some(command)
+    };
+
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    let report = run_structured(command()?, deadline);
+    if report.is_none()
+        && Instant::now() < deadline
+        && let Ok(mut child) = command()?
             .args(["-p", "/usage"])
-            // A neutral working directory, so the run is not attributed to
-            // whatever directory the tray happened to start in.
-            .current_dir(home.unwrap_or_else(|| PathBuf::from("/")))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::null())
             .spawn()
-        else {
-            return;
+    {
+        wait_for_exit(&mut child, deadline);
+    }
+    report
+}
+
+fn run_structured(mut command: Command, deadline: Instant) -> Option<AppUsage> {
+    let (reader, writer) = UnixStream::pair().ok()?;
+    reader.set_nonblocking(true).ok()?;
+    let mut child = command
+        .args([
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "-p",
+            "/usage",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .stdout(OwnedFd::from(writer))
+        .spawn()
+        .ok()?;
+    drop(command);
+
+    let report = read_report(BufReader::new(reader), deadline);
+    if wait_for_exit(&mut child, deadline) {
+        report
+    } else {
+        None
+    }
+}
+
+fn wait_for_exit(child: &mut Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    PROCESS_POLL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+fn read_report(mut stream: impl BufRead, deadline: Instant) -> Option<AppUsage> {
+    let mut report = None;
+    let mut line = Vec::new();
+    while Instant::now() < deadline {
+        let bytes = match stream.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(
+                    PROCESS_POLL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
         };
-        // Reap the child, but never wait forever on a hung CLI: poll for up
-        // to two minutes, then kill it. One mostly-sleeping thread, not load.
-        for _ in 0..120 {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_secs(1)),
-                Err(_) => return,
+        let count = bytes.len();
+        for next in bytes.split_inclusive(|&byte| byte == b'\n') {
+            line.extend_from_slice(next);
+            if next.ends_with(b"\n") {
+                report = parse_assistant_report(&line).or(report);
+                line.clear();
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-    });
+        stream.consume(count);
+    }
+    parse_assistant_report(&line).or(report)
+}
+
+fn parse_assistant_report(line: &[u8]) -> Option<AppUsage> {
+    let event: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if event.get("type")?.as_str()? != "assistant" {
+        return None;
+    }
+    let limits = event
+        .get("usage_report")?
+        .get("rate_limits")?
+        .get("limits")?
+        .as_array()?;
+    crate::appcache::usage_from_limits(limits, Timestamp::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ts(secs: i64) -> jiff::Timestamp {
-        jiff::Timestamp::from_second(secs).expect("valid timestamp")
+    #[test]
+    fn a_manual_refresh_starts_immediately_and_joins_work_in_progress() {
+        let mut schedule = Schedule::default();
+        let start = std::time::Instant::now();
+        let soon = start + std::time::Duration::from_secs(1);
+        assert_eq!(schedule.request(false, true, start), Request::Skip);
+        assert_eq!(schedule.request(true, false, start), Request::Start);
+        assert_eq!(schedule.request(true, true, soon), Request::InProgress);
+        schedule.complete();
+        assert_eq!(schedule.request(true, false, soon), Request::Skip);
+        assert_eq!(schedule.request(true, true, soon), Request::Start);
     }
 
-    const NOW: i64 = 1_700_000_000;
+    #[test]
+    fn reads_weekly_only_quota_from_the_top_level_assistant_report() {
+        let stream = br#"noise
+{"type":"system","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":9}]}}}
+{"type":"assistant","message":{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":8}]}}}}
+{"type":"assistant","usage_report":{"rate_limits":{"limits":[]}}}
+{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":93,"resets_at":"2026-12-29T13:00:00+00:00"},{"kind":"weekly_scoped","percent":99,"resets_at":"2026-12-29T13:00:00+00:00","scope":{"model":{"display_name":"Fable"}}}]}}}
+{"type":"result","num_turns":0,"usage":{"input_tokens":0}}
+"#;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let report = read_report(&stream[..], deadline).expect("usable assistant report");
+        assert_eq!(report.session, None);
+        assert_eq!(
+            report.weekly.as_ref().and_then(|metric| metric.percent),
+            Some(93.0)
+        );
+        assert_eq!(
+            report.weekly.and_then(|metric| metric.resets_at),
+            "2026-12-29T13:00:00Z".parse().ok()
+        );
+        assert_eq!(report.scoped.len(), 1);
+        assert_eq!(report.scoped[0].name, "Fable");
+        assert_eq!(report.scoped[0].metric.percent, Some(99.0));
+        assert!(report.fetched_at.is_some());
+
+        let session_stream = br#"{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":11}]}}}"#;
+        let report = read_report(&session_stream[..], deadline).expect("session report");
+        assert_eq!(report.session.and_then(|metric| metric.percent), Some(11.0));
+    }
+
+    #[test]
+    fn uses_the_structured_report_or_falls_back_to_plain_usage() {
+        let temp = crate::testutil::TempDir::new("cli-refresh-fallback");
+        let claude = temp.path().join("claude");
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+case "$#" in
+    9)
+        [ "$1" = --safe-mode ] && [ "$2" = --strict-mcp-config ] &&
+        [ "$3" = --setting-sources ] && [ -z "$4" ] &&
+        [ "$5" = -p ] && [ "$6" = /usage ] &&
+        [ "$7" = --output-format ] && [ "$8" = stream-json ] &&
+        [ "$9" = --verbose ] || exit 2
+        echo structured >> attempts
+        [ ! -e unsupported ] || exit 2
+        if [ -e report ]; then
+            cat report
+        fi
+        echo '{"type":"result","num_turns":0}'
+        ;;
+    2)
+        [ "$1" = -p ] && [ "$2" = /usage ] || exit 2
+        echo plain >> attempts
+        ;;
+esac
+"#,
+        )
+        .expect("write fake Claude CLI");
+        crate::testutil::set_mode(&claude, 0o755);
+
+        let attempts = temp.path().join("attempts");
+        let enabled = || !attempts.exists();
+        assert!(run_refresh(&claude, None, temp.path(), enabled).is_none());
+        assert!(run_refresh(&claude, None, temp.path(), enabled).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("read attempts"),
+            "structured\n"
+        );
+        std::fs::write(&attempts, "").expect("clear attempts");
+
+        assert!(run_refresh(&claude, None, temp.path(), || true).is_none());
+        std::fs::write(temp.path().join("unsupported"), "").expect("disable stream support");
+        assert!(run_refresh(&claude, None, temp.path(), || true).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("read attempts"),
+            "structured\nplain\nstructured\nplain\n"
+        );
+
+        std::fs::remove_file(temp.path().join("unsupported")).expect("enable stream support");
+        std::fs::write(
+            temp.path().join("report"),
+            r#"{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":93}]}}}
+"#,
+        )
+        .expect("write usage report");
+        let report = run_refresh(&claude, None, temp.path(), || true).expect("structured report");
+        assert_eq!(report.weekly.and_then(|metric| metric.percent), Some(93.0));
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("read attempts"),
+            "structured\nplain\nstructured\nplain\nstructured\n"
+        );
+    }
 
     #[test]
     fn disabled_never_refreshes() {
-        assert!(!should_refresh(false, None, None, None, ts(NOW)));
+        let mut schedule = Schedule::default();
+        assert_eq!(
+            schedule.request(false, false, Instant::now()),
+            Request::Skip
+        );
     }
 
     #[test]
-    fn no_blob_and_never_attempted_refreshes() {
-        assert!(should_refresh(true, None, None, None, ts(NOW)));
-    }
-
-    #[test]
-    fn a_fresh_blob_does_not_refresh() {
-        assert!(!should_refresh(
-            true,
-            Some(ts(NOW - 600)),
-            None,
-            None,
-            ts(NOW)
-        ));
-    }
-
-    #[test]
-    fn a_blob_older_than_an_hour_refreshes() {
-        assert!(should_refresh(
-            true,
-            Some(ts(NOW - 3601)),
-            None,
-            None,
-            ts(NOW)
-        ));
-    }
-
-    #[test]
-    fn a_recent_attempt_blocks_retry_even_with_an_old_blob() {
-        // The attempt failed (blob still old) — do not respawn every tick.
-        assert!(!should_refresh(
-            true,
-            Some(ts(NOW - 7200)),
-            None,
-            Some(ts(NOW - 120)),
-            ts(NOW)
-        ));
-    }
-
-    #[test]
-    fn an_old_attempt_allows_another_try() {
-        assert!(should_refresh(
-            true,
-            Some(ts(NOW - 7200)),
-            None,
-            Some(ts(NOW - 3601)),
-            ts(NOW)
-        ));
-    }
-
-    #[test]
-    fn a_future_dated_blob_counts_as_fresh_not_negative_age() {
-        // Clock skew: a blob "from the future" means the writer's clock ran
-        // ahead, not that a refresh is due.
-        assert!(!should_refresh(
-            true,
-            Some(ts(NOW + 600)),
-            None,
-            None,
-            ts(NOW)
-        ));
-    }
-
-    #[test]
-    fn activity_since_the_fetch_refreshes_after_ten_minutes() {
-        let fetched = Some(ts(NOW - 601));
-        let activity = Some(ts(NOW - 5));
-        assert!(should_refresh(true, fetched, activity, None, ts(NOW)));
-    }
-
-    #[test]
-    fn activity_since_the_fetch_still_waits_out_the_ten_minutes() {
-        let fetched = Some(ts(NOW - 300));
-        let activity = Some(ts(NOW - 5));
-        assert!(!should_refresh(true, fetched, activity, None, ts(NOW)));
-    }
-
-    #[test]
-    fn activity_older_than_the_fetch_keeps_the_hourly_cadence() {
-        // The blob already covers everything the hook reported: idle.
-        let fetched = Some(ts(NOW - 1800));
-        let activity = Some(ts(NOW - 2400));
-        assert!(!should_refresh(true, fetched, activity, None, ts(NOW)));
-    }
-
-    #[test]
-    fn a_failed_attempt_while_active_is_retried_after_ten_minutes_not_sooner() {
-        let fetched = Some(ts(NOW - 7200));
-        let activity = Some(ts(NOW - 5));
-        let recent = Some(ts(NOW - 120));
-        let earlier = Some(ts(NOW - 601));
-        assert!(!should_refresh(true, fetched, activity, recent, ts(NOW)));
-        assert!(should_refresh(true, fetched, activity, earlier, ts(NOW)));
+    fn an_idle_attempt_is_due_again_after_ten_minutes() {
+        let mut schedule = Schedule::default();
+        let start = Instant::now();
+        assert_eq!(schedule.request(true, false, start), Request::Start);
+        schedule.complete();
+        assert_eq!(
+            schedule.request(true, false, start + Duration::from_secs(599)),
+            Request::Skip
+        );
+        assert_eq!(
+            schedule.request(true, false, start + Duration::from_secs(600)),
+            Request::Start
+        );
     }
 
     fn fake_claude(dir: &Path, mode: u32) {

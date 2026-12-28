@@ -26,15 +26,33 @@ pub struct ScopedMetric {
     pub metric: Metric,
 }
 
-/// The usable subset of `cachedUsageUtilization`, once extracted.
+/// Usage from Claude Code's cache or its structured `/usage` report.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppUsage {
     pub session: Option<Metric>,
     pub weekly: Option<Metric>,
     /// Per-model weekly buckets, in the order Claude Code listed them.
     pub scoped: Vec<ScopedMetric>,
-    /// When Claude Code fetched this from the API (`fetchedAtMs`).
+    /// Cache fetch time or structured report receipt time.
     pub fetched_at: Option<jiff::Timestamp>,
+}
+
+impl AppUsage {
+    pub fn with_resets_applied(mut self, now: jiff::Timestamp) -> Self {
+        for metric in self
+            .session
+            .iter_mut()
+            .chain(&mut self.weekly)
+            .chain(self.scoped.iter_mut().map(|bucket| &mut bucket.metric))
+        {
+            if metric.percent.is_some_and(|percent| percent != 0.0)
+                && metric.resets_at.is_some_and(|reset| reset < now)
+            {
+                metric.percent = Some(0.0);
+            }
+        }
+        self
+    }
 }
 
 /// Reads and parses `.claude.json` at `path`. Any failure — missing file,
@@ -64,7 +82,7 @@ pub fn parse_app_cache(body: &str, now: jiff::Timestamp) -> Option<AppUsage> {
         utilization
             .and_then(|u| u.get(key))
             .filter(|w| w.is_object())
-            .map(|w| parse_window(w, "utilization", now))
+            .map(|w| parse_window(w, "utilization"))
     };
 
     let scoped = utilization
@@ -74,47 +92,61 @@ pub fn parse_app_cache(body: &str, now: jiff::Timestamp) -> Option<AppUsage> {
             entries
                 .iter()
                 .filter(|entry| entry.get("kind").and_then(|k| k.as_str()) == Some("weekly_scoped"))
-                .filter_map(|entry| {
-                    let name = entry
-                        .get("scope")?
-                        .get("model")?
-                        .get("display_name")?
-                        .as_str()?
-                        .to_string();
-                    Some(ScopedMetric {
-                        name,
-                        metric: parse_window(entry, "percent", now),
-                    })
-                })
+                .filter_map(|entry| scoped_metric(entry, parse_window(entry, "percent")))
                 .collect()
         })
         .unwrap_or_default();
 
-    Some(AppUsage {
-        session: window("five_hour"),
-        weekly: window("seven_day"),
-        scoped,
-        fetched_at,
-    })
+    Some(
+        AppUsage {
+            session: window("five_hour"),
+            weekly: window("seven_day"),
+            scoped,
+            fetched_at,
+        }
+        .with_resets_applied(now),
+    )
 }
 
-/// Parses one rate-limit window object. `percent_key` differs between the
-/// named buckets (`utilization`) and the `limits` entries (`percent`);
-/// `resets_at` is an ISO-8601 string in both. The past-reset zeroing rule is
-/// the same as `source::parse_metric`'s: a window whose reset has passed
-/// rolled over while nothing was running, so its recorded percent describes a
-/// window that no longer exists.
-fn parse_window(value: &serde_json::Value, percent_key: &str, now: jiff::Timestamp) -> Metric {
+pub fn usage_from_limits(
+    limits: &[serde_json::Value],
+    fetched_at: jiff::Timestamp,
+) -> Option<AppUsage> {
+    let mut usage = AppUsage {
+        fetched_at: Some(fetched_at),
+        ..AppUsage::default()
+    };
+    for entry in limits {
+        let metric = parse_window(entry, "percent");
+        if metric == Metric::default() {
+            continue;
+        }
+        match entry.get("kind").and_then(|kind| kind.as_str()) {
+            Some("session") => usage.session = Some(metric),
+            Some("weekly_all") => usage.weekly = Some(metric),
+            Some("weekly_scoped") => usage.scoped.extend(scoped_metric(entry, metric)),
+            _ => {}
+        }
+    }
+    (usage.session.is_some() || usage.weekly.is_some() || !usage.scoped.is_empty()).then_some(usage)
+}
+
+fn scoped_metric(entry: &serde_json::Value, metric: Metric) -> Option<ScopedMetric> {
+    let name = entry
+        .get("scope")?
+        .get("model")?
+        .get("display_name")?
+        .as_str()?
+        .to_string();
+    Some(ScopedMetric { name, metric })
+}
+
+fn parse_window(value: &serde_json::Value, percent_key: &str) -> Metric {
     let percent = value.get(percent_key).and_then(|v| v.as_f64());
     let resets_at = value
         .get("resets_at")
         .and_then(|v| v.as_str())
         .and_then(|text| text.parse::<jiff::Timestamp>().ok());
-
-    let percent = match (percent, resets_at) {
-        (Some(p), Some(r)) if r < now && p != 0.0 => Some(0.0),
-        (p, _) => p,
-    };
 
     Metric { percent, resets_at }
 }

@@ -1,9 +1,5 @@
-//! Claude usage tray: reads the statusline usage cache on a timer and renders
-//! it as a tray icon (a StatusNotifierItem on Linux, a menu bar `NSStatusItem`
-//! on macOS). No credentials, no writes outside its
-//! own config, the Claude config directory, and autostart files, and no
-//! network beyond the optional once-daily GitHub release check in
-//! [`update`] — nothing about the user's usage ever leaves the machine.
+//! Claude quota tray for Linux and macOS. It reads local caches and can ask
+//! Claude Code to refresh them through `/usage` using the CLI's own login.
 //!
 //! The same binary is also the statusline command itself (`statusline`
 //! subcommand) and its own installer (`hook install|uninstall|status`), so
@@ -1060,7 +1056,7 @@ enum PostRead {
     /// No toast: a timer tick, or an action that already emitted its own.
     Silent,
     /// "Check for new data": report whether the cache moved forward.
-    RefreshToast,
+    RefreshToast(Option<Box<source::UsageSnapshot>>),
     /// A left-click: report a worded summary of current usage.
     StatusToast,
 }
@@ -1096,8 +1092,6 @@ fn run_tray() {
 
     let (wake_tx, wake_rx) = mpsc::channel::<Wake>();
 
-    // The only network activity in the whole program, and the only thing the
-    // `check_updates` setting gates.
     spawn_update_checker(check_updates, updates, wake_tx.clone());
 
     // The one toast every fresh install gets. On macOS this is what makes the
@@ -1120,9 +1114,9 @@ fn run_tray() {
         });
     }
 
-    let snapshot = read_usage(&kayfabe_path, &follows);
+    let snapshot = read_usage(&kayfabe_path, &follows, None);
 
-    let core = ui::TrayCore::new(snapshot.clone(), settings, wake_tx);
+    let core = ui::TrayCore::new(snapshot.clone(), settings, wake_tx.clone());
     // Blocks for the rest of the program: on Linux the closure below runs on
     // this thread and the tray service gets one of its own; another backend may
     // do the reverse. Nothing after this call may assume it came back early.
@@ -1133,6 +1127,7 @@ fn run_tray() {
             &kayfabe_path,
             &follows,
             &wake_rx,
+            &wake_tx,
             &cli_refresh,
             &interval,
             &notify_prefs,
@@ -1146,24 +1141,20 @@ fn run_tray() {
     }
 }
 
-/// One read of everything the tray shows. The profiles are looked up again
-/// every time, so one that appears while the tray runs shows up on the next
-/// poll.
-fn read_usage(kayfabe_path: &Path, follows: &ui::FollowsHandle) -> source::UsageSnapshot {
+fn read_usage(
+    kayfabe_path: &Path,
+    follows: &ui::FollowsHandle,
+    report: Option<&cli_refresh::Report>,
+) -> source::UsageSnapshot {
     source::read_merged_or_kayfabe(
         &profiles::discover().profiles,
+        report,
         &follows.get(),
         kayfabe_path,
         Timestamp::now(),
     )
 }
 
-/// The poll loop: re-reads the cache on a timer, on demand, and whenever a
-/// pending quota reset comes due, pushing anything that changed to the tray and
-/// emitting the notifications the pure state machines in [`ui`] ask for.
-///
-/// Returning ends the program — the backend shuts the tray down and
-/// [`platform::run`] returns.
 #[allow(clippy::too_many_arguments)]
 fn poll_loop(
     handle: platform::TrayHandle,
@@ -1171,7 +1162,8 @@ fn poll_loop(
     kayfabe_path: &std::path::Path,
     follows: &ui::FollowsHandle,
     wake_rx: &mpsc::Receiver<Wake>,
-    cli_refresh: &std::sync::atomic::AtomicBool,
+    wake_tx: &mpsc::Sender<Wake>,
+    cli_refresh: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     interval: &std::sync::atomic::AtomicU64,
     notify_prefs: &ui::NotifyHandle,
     mut binary_watch: Option<&mut binary::BinaryWatch>,
@@ -1186,10 +1178,19 @@ fn poll_loop(
     // cycle re-renders this and pushes a refresh on any difference — the
     // "ticker" that keeps `resets in 17 h` honest overnight.
     let mut last_rendered = ui::tooltip_text(&snapshot, Timestamp::now());
-    // When this process last spawned `claude -p "/usage"`. Process-local on
-    // purpose: a minutes-scale cadence does not need to survive restarts, and
-    // the blob's own `fetchedAtMs` already carries the cross-process truth.
-    let mut last_cli_refresh: Option<Timestamp> = None;
+    let mut cli_schedule = cli_refresh::Schedule::default();
+    let mut cli_report = None;
+    let mut manual_refresh_from = None;
+    let request_cli_refresh = |schedule: &mut cli_refresh::Schedule, manual| {
+        let request = schedule.request(cli_refresh.load(Ordering::Relaxed), manual, Instant::now());
+        if request == cli_refresh::Request::Start {
+            let wake_tx = wake_tx.clone();
+            cli_refresh::spawn_refresh(cli_refresh.clone(), move |report| {
+                let _ = wake_tx.send(Wake::CliRefreshed(report));
+            });
+        }
+        request != cli_refresh::Request::Skip
+    };
 
     loop {
         // Re-read the preferences every cycle so a menu toggle applies live.
@@ -1198,23 +1199,7 @@ fn poll_loop(
             notify(&alert);
         }
 
-        // Optionally keep Claude Code's usage blob (the per-model rows'
-        // only source) from going stale: one headless CLI run every ten
-        // minutes while Claude Code is in use here, hourly otherwise, gated
-        // by the settings toggle. The spawn is fire-and-forget; a later poll
-        // tick picks up whatever it wrote.
-        if cli_refresh::should_refresh(
-            cli_refresh.load(Ordering::Relaxed),
-            snapshot.scoped_fetched_at,
-            source::latest_hook_activity(&profiles::discover().profiles),
-            last_cli_refresh,
-            Timestamp::now(),
-        ) {
-            last_cli_refresh = Some(Timestamp::now());
-            cli_refresh::spawn_refresh(source::recorded_claude_path(
-                &profiles::discover().profiles,
-            ));
-        }
+        request_cli_refresh(&mut cli_schedule, false);
 
         // Has the program on disk been replaced since this process started? One
         // `stat` per cycle, and it fires exactly once: the toast says it, and
@@ -1241,7 +1226,7 @@ fn poll_loop(
             // re-read reports the fresh one (the reader zeroes a percentage
             // whose `resets_at` has passed), so the icon follows the
             // notification instead of lagging a whole interval behind it.
-            let next = read_usage(kayfabe_path, follows);
+            let next = read_usage(kayfabe_path, follows, cli_report.as_ref());
             if ui::snapshot_changed(&snapshot, &next) {
                 handle.set_snapshot(next.clone());
                 last_rendered = ui::tooltip_text(&next, Timestamp::now());
@@ -1252,22 +1237,41 @@ fn poll_loop(
 
         // Re-read the interval every cycle so a settings change applies live,
         // and never sleep past a pending quota reset.
-        let wait = ui::poll_wait(
+        let mut wait = ui::poll_wait(
             interval.load(Ordering::Relaxed),
             notifiers.deadline(),
             Timestamp::now(),
         );
+        if cli_refresh.load(Ordering::Relaxed)
+            && let Some(until_due) = cli_schedule.until_due(Instant::now())
+        {
+            wait = wait.min(until_due);
+        }
         let post_read = match wake_rx.recv_timeout(wait) {
-            // "Check for new data": re-read *and* tell the user whether the
-            // cache moved forward.
-            Ok(Wake::Refresh) => PostRead::RefreshToast,
+            Ok(Wake::Refresh) => {
+                if request_cli_refresh(&mut cli_schedule, true) {
+                    manual_refresh_from.get_or_insert_with(|| snapshot.clone());
+                    continue;
+                }
+                PostRead::RefreshToast(None)
+            }
+            Ok(Wake::CliRefreshed(report)) => {
+                cli_schedule.complete();
+                if report.is_some() {
+                    cli_report = report;
+                }
+                match manual_refresh_from.take() {
+                    Some(before) => PostRead::RefreshToast(Some(Box::new(before))),
+                    None => PostRead::Silent,
+                }
+            }
             // Left-click: re-read (cheap) and show a worded summary of
             // current usage — never a "did it change" report.
             Ok(Wake::ShowStatus) => PostRead::StatusToast,
             // The timer expired: re-read silently.
             Err(RecvTimeoutError::Timeout) => PostRead::Silent,
             // The interval changed mid-wait: start a fresh wait with it.
-            Ok(Wake::IntervalChanged) => continue,
+            Ok(Wake::IntervalChanged | Wake::CliRefreshChanged) => continue,
             // A notification toggle changed: pick it up at the top of the loop.
             Ok(Wake::NotifyChanged) => continue,
             // The icon style changed, or the desktop switched theme under
@@ -1306,14 +1310,18 @@ fn poll_loop(
             break;
         }
 
-        let next = read_usage(kayfabe_path, follows);
+        let next = read_usage(kayfabe_path, follows, cli_report.as_ref());
         let pushed = ui::snapshot_changed(&snapshot, &next);
         if pushed {
             handle.set_snapshot(next.clone());
         }
         match post_read {
-            PostRead::RefreshToast => {
-                notify_refresh(&ui::refresh_message(&snapshot, &next, Timestamp::now()));
+            PostRead::RefreshToast(before) => {
+                notify_refresh(&ui::refresh_message(
+                    before.as_deref().unwrap_or(&snapshot),
+                    &next,
+                    Timestamp::now(),
+                ));
             }
             PostRead::StatusToast => {
                 notify_refresh(&ui::status_message(&next, Timestamp::now()));
