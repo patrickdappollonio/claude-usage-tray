@@ -192,13 +192,9 @@ pub struct Config {
     pub notify_models: bool,
     /// How the icon is colored.
     pub icon_style: IconStyle,
-    /// Whether the once-daily GitHub releases check runs. The only setting
-    /// that gates a network request, which is why it is re-read on every
-    /// cycle rather than captured at startup.
+    /// Whether the once-daily GitHub release check runs.
     pub check_updates: bool,
-    /// Whether the tray may run `claude -p "/usage"` (headless, token-free)
-    /// to refresh Claude Code's own usage blob once it is more than an hour
-    /// old — that blob is the only source of the per-model weekly rows.
+    /// Whether the tray runs Claude Code's `/usage` on a timer and on demand.
     pub cli_refresh: bool,
     /// Which profile drives the icon when there is more than one.
     pub icon_follows: IconFollows,
