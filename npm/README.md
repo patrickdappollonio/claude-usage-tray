@@ -41,15 +41,15 @@ re-run it after upgrading the package.
 - Claude Code >= 2.1.80 (the version that added `rate_limits` to the statusline
   JSON), on a Pro, Max, Ultra or Team subscription account.
 
-## No credentials, one optional network request
+## How usage refreshes
 
-This tray never reads your Claude credentials. It only reads a local JSON
-file — the data Claude Code itself already hands to your statusline on stdin.
+The tray reads local statusline and cache data. By default it also asks
+Claude Code for a usage report every ten minutes and when you click
+**Check for new data**. Claude Code handles your credentials and contacts
+Anthropic using your existing login.
 
-The only network request it can make is an optional update check, once a day,
-against the GitHub releases API. It sends nothing but the program name and
-version. Turn off `Settings > Check for updates` and it makes no network
-requests at all.
+For local checks only, turn off **Refresh usage via Claude CLI** and
+**Check for updates** in Settings. The latter controls daily GitHub release checks.
 
 Full documentation:
 <https://github.com/patrickdappollonio/claude-usage-tray>
