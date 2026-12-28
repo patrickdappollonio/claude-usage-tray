@@ -1163,7 +1163,7 @@ fn poll_loop(
     follows: &ui::FollowsHandle,
     wake_rx: &mpsc::Receiver<Wake>,
     wake_tx: &mpsc::Sender<Wake>,
-    cli_refresh: &std::sync::atomic::AtomicBool,
+    cli_refresh: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     interval: &std::sync::atomic::AtomicU64,
     notify_prefs: &ui::NotifyHandle,
     mut binary_watch: Option<&mut binary::BinaryWatch>,
@@ -1185,7 +1185,7 @@ fn poll_loop(
         let request = schedule.request(cli_refresh.load(Ordering::Relaxed), manual, Instant::now());
         if request == cli_refresh::Request::Start {
             let wake_tx = wake_tx.clone();
-            cli_refresh::spawn_refresh(move |report| {
+            cli_refresh::spawn_refresh(cli_refresh.clone(), move |report| {
                 let _ = wake_tx.send(Wake::CliRefreshed(report));
             });
         }

@@ -309,6 +309,8 @@ pub fn refresh_message(
 
 fn has_new_usage(previous: Option<&UsageSnapshot>, current: &UsageSnapshot) -> bool {
     (current.written_at.is_some() && current.written_at != previous.and_then(|s| s.written_at))
+        || (current.weekly_fetched_at.is_some()
+            && current.weekly_fetched_at != previous.and_then(|s| s.weekly_fetched_at))
         || (!current.scoped.is_empty()
             && current.scoped_fetched_at.is_some()
             && current.scoped_fetched_at != previous.and_then(|s| s.scoped_fetched_at))
@@ -2365,6 +2367,35 @@ mod tests {
             metric: metric(Some(71.0), Some(BASE + 1000)),
         });
         assert!(refresh_message(&before, &after, ts(BASE)).starts_with("Updated — "));
+    }
+
+    #[test]
+    fn refresh_message_reports_a_weekly_reading_behind_a_newer_session_hook() {
+        let mut before = full(SnapshotState::Fresh, BASE - 10, 64.0, 0.0);
+        before.weekly = None;
+        let usage = crate::appcache::AppUsage {
+            weekly: Some(metric(Some(47.0), Some(BASE + 1000))),
+            fetched_at: Some(ts(BASE - 20)),
+            ..Default::default()
+        };
+        let after = crate::source::merge_snapshot(before.clone(), Some(usage.clone()), ts(BASE));
+        assert_eq!(
+            refresh_message(&before, &after, ts(BASE)),
+            "Updated — Session 64%, Weekly 47%"
+        );
+        let older = crate::source::merge_snapshot(
+            before,
+            Some(crate::appcache::AppUsage {
+                fetched_at: Some(ts(BASE - 30)),
+                ..usage
+            }),
+            ts(BASE),
+        );
+        assert_eq!(
+            refresh_message(&older, &after, ts(BASE)),
+            "Updated — Session 64%, Weekly 47%"
+        );
+        assert!(refresh_message(&after, &after, ts(BASE)).starts_with("No new data"));
     }
 
     #[test]

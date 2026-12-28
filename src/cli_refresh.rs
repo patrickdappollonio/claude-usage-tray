@@ -7,6 +7,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::appcache::AppUsage;
@@ -145,13 +147,13 @@ pub fn resolve(
     Some((claude, dirs))
 }
 
-pub fn spawn_refresh(done: impl FnOnce(Option<Report>) + Send + 'static) {
+pub fn spawn_refresh(enabled: Arc<AtomicBool>, done: impl FnOnce(Option<Report>) + Send + 'static) {
     std::thread::spawn(move || {
-        done(refresh());
+        done(refresh(&enabled));
     });
 }
 
-fn refresh() -> Option<Report> {
+fn refresh(enabled: &AtomicBool) -> Option<Report> {
     let discovery = crate::profiles::discover();
     let primary = discovery.profiles.first()?;
     let home = dirs::home_dir();
@@ -163,6 +165,7 @@ fn refresh() -> Option<Report> {
         &claude,
         path.as_deref(),
         home.as_deref().unwrap_or(Path::new("/")),
+        || enabled.load(Ordering::Relaxed),
     )?;
     Some(Report {
         config_dir: primary.config_dir.clone(),
@@ -170,12 +173,20 @@ fn refresh() -> Option<Report> {
     })
 }
 
-fn run_refresh(claude: &Path, path: Option<&OsStr>, home: &Path) -> Option<AppUsage> {
+fn run_refresh(
+    claude: &Path,
+    path: Option<&OsStr>,
+    home: &Path,
+    enabled: impl Fn() -> bool,
+) -> Option<AppUsage> {
     // A relative profile is resolved before the child changes to the home directory.
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
         .and_then(|dir| std::path::absolute(dir).ok());
     let command = || {
+        if !enabled() {
+            return None;
+        }
         let mut command = Command::new(claude);
         if let Some(path) = path {
             command.env("PATH", path);
@@ -187,14 +198,14 @@ fn run_refresh(claude: &Path, path: Option<&OsStr>, home: &Path) -> Option<AppUs
             .current_dir(home)
             .stdin(Stdio::null())
             .stderr(Stdio::null());
-        command
+        Some(command)
     };
 
     let deadline = Instant::now() + PROCESS_TIMEOUT;
-    let report = run_structured(command(), deadline);
+    let report = run_structured(command()?, deadline);
     if report.is_none()
         && Instant::now() < deadline
-        && let Ok(mut child) = command()
+        && let Ok(mut child) = command()?
             .args(["-p", "/usage"])
             .stdout(Stdio::null())
             .spawn()
@@ -369,11 +380,21 @@ esac
         .expect("write fake Claude CLI");
         crate::testutil::set_mode(&claude, 0o755);
 
-        assert!(run_refresh(&claude, None, temp.path()).is_none());
-        std::fs::write(temp.path().join("unsupported"), "").expect("disable stream support");
-        assert!(run_refresh(&claude, None, temp.path()).is_none());
+        let attempts = temp.path().join("attempts");
+        let enabled = || !attempts.exists();
+        assert!(run_refresh(&claude, None, temp.path(), enabled).is_none());
+        assert!(run_refresh(&claude, None, temp.path(), enabled).is_none());
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("attempts")).expect("read attempts"),
+            std::fs::read_to_string(&attempts).expect("read attempts"),
+            "structured\n"
+        );
+        std::fs::write(&attempts, "").expect("clear attempts");
+
+        assert!(run_refresh(&claude, None, temp.path(), || true).is_none());
+        std::fs::write(temp.path().join("unsupported"), "").expect("disable stream support");
+        assert!(run_refresh(&claude, None, temp.path(), || true).is_none());
+        assert_eq!(
+            std::fs::read_to_string(&attempts).expect("read attempts"),
             "structured\nplain\nstructured\nplain\n"
         );
 
@@ -384,10 +405,10 @@ esac
 "#,
         )
         .expect("write usage report");
-        let report = run_refresh(&claude, None, temp.path()).expect("structured report");
+        let report = run_refresh(&claude, None, temp.path(), || true).expect("structured report");
         assert_eq!(report.weekly.and_then(|metric| metric.percent), Some(93.0));
         assert_eq!(
-            std::fs::read_to_string(temp.path().join("attempts")).expect("read attempts"),
+            std::fs::read_to_string(&attempts).expect("read attempts"),
             "structured\nplain\nstructured\nplain\nstructured\n"
         );
     }

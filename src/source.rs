@@ -48,6 +48,7 @@ pub struct RateLimits {
 pub struct UsageSnapshot {
     pub session: Option<Metric>,
     pub weekly: Option<Metric>,
+    pub weekly_fetched_at: Option<jiff::Timestamp>,
     /// Per-model weekly buckets, carried only by the app cache or CLI report.
     pub scoped: Vec<crate::appcache::ScopedMetric>,
     /// The scoped buckets can be older than the winning session/weekly source.
@@ -351,6 +352,7 @@ pub fn fake_snapshot(
                 }]
             })
             .unwrap_or_default(),
+        weekly_fetched_at: written_at,
         scoped_fetched_at: written_at,
         written_at,
         state: classify(written_at, now),
@@ -374,11 +376,7 @@ pub fn read_merged_or_kayfabe(
                 .map(|profile| ProfileUsage {
                     name: profile.name.clone(),
                     on_icon: false,
-                    snapshot: merge_snapshot(
-                        read_snapshot(&profile.cache_path, now),
-                        read_rich_usage(profile, report, now),
-                        now,
-                    ),
+                    snapshot: read_profile_usage(profile, report, now),
                 })
                 .collect();
             combine_profiles(readings, follows)
@@ -387,17 +385,25 @@ pub fn read_merged_or_kayfabe(
     }
 }
 
-fn read_rich_usage(
+fn read_profile_usage(
     profile: &crate::profiles::Profile,
     report: Option<&crate::cli_refresh::Report>,
     now: jiff::Timestamp,
-) -> Option<crate::appcache::AppUsage> {
+) -> UsageSnapshot {
+    let hook = read_snapshot(&profile.cache_path, now);
     let cache = crate::appcache::read_app_usage(&profile.app_cache_path, now);
-    report
+    let Some(report) = report
         .filter(|report| report.config_dir == profile.config_dir)
         .filter(|report| report.usage.fetched_at >= cache.as_ref().and_then(|app| app.fetched_at))
-        .map(|report| report.usage.clone().as_of(now))
-        .or(cache)
+    else {
+        return merge_snapshot(hook, cache, now);
+    };
+    let local = if report.usage.weekly.is_none() {
+        merge_snapshot(hook, cache, now)
+    } else {
+        hook
+    };
+    merge_snapshot(local, Some(report.usage.clone().as_of(now)), now)
 }
 
 /// Turns one reading per profile into the snapshot the tray shows.
@@ -487,7 +493,7 @@ pub fn merge_snapshot(
     let Some(app) = app else {
         return hook;
     };
-    let hook_missing = hook.state == SnapshotState::Missing;
+    let hook_missing = hook.hook_missing || hook.state == SnapshotState::Missing;
 
     // An undated app cache can't win a freshness contest, but a dated one
     // beats a hook with no known mtime: data of known age over data of none.
@@ -506,22 +512,29 @@ pub fn merge_snapshot(
             winner.or(loser)
         }
     };
-    let (session, weekly, written_at) = if app_newer {
+    let (session, written_at) = if app_newer {
         (
             pick_session(app.session, app.weekly.is_some(), hook.session),
-            app.weekly.or(hook.weekly),
             app.fetched_at,
         )
     } else {
         (
             pick_session(hook.session, hook.weekly.is_some(), app.session),
-            hook.weekly.or(app.weekly),
             hook.written_at.or(app.fetched_at),
         )
     };
-
-    let no_data_at_all =
-        hook_missing && session.is_none() && weekly.is_none() && app.scoped.is_empty();
+    let (weekly, weekly_fetched_at) =
+        if app.weekly.is_some() && (app_newer || hook.weekly.is_none()) {
+            (app.weekly, app.fetched_at)
+        } else {
+            (hook.weekly, hook.weekly_fetched_at)
+        };
+    let (scoped, scoped_fetched_at) = if app.scoped.is_empty() {
+        (hook.scoped, hook.scoped_fetched_at)
+    } else {
+        (app.scoped, app.fetched_at)
+    };
+    let no_data_at_all = hook_missing && session.is_none() && weekly.is_none() && scoped.is_empty();
     let state = if no_data_at_all {
         SnapshotState::Missing
     } else {
@@ -531,8 +544,9 @@ pub fn merge_snapshot(
     UsageSnapshot {
         session,
         weekly,
-        scoped: app.scoped,
-        scoped_fetched_at: app.fetched_at,
+        weekly_fetched_at,
+        scoped,
+        scoped_fetched_at,
         written_at,
         state,
         hook_missing,
@@ -566,6 +580,7 @@ pub fn snapshot_from(
     };
     UsageSnapshot {
         session: limits.session,
+        weekly_fetched_at: limits.weekly.as_ref().and(written_at),
         weekly: limits.weekly,
         written_at,
         state: classify(written_at, now),
@@ -1109,6 +1124,47 @@ mod tests {
         );
         assert_eq!(snap.scoped[0].metric.percent, Some(71.0));
         assert_eq!(read_at(MERGE_NOW + 6).scoped[0].metric.percent, Some(0.0));
+    }
+
+    #[test]
+    fn session_only_cli_report_keeps_cached_weekly_limits_and_their_age() {
+        let temp = TempDir::new("cli-report-weekly");
+        let dir = temp.path();
+        let cache = dir.join(".claude.json");
+        std::fs::write(
+            &cache,
+            include_str!("../tests/fixtures/appcache/valid_full.json"),
+        )
+        .expect("write app cache");
+        let profile = profile(&dir.join(CACHE_FILE_NAME), &cache);
+        let fetched_at =
+            jiff::Timestamp::from_millisecond(1_786_841_753_450).expect("fixture time");
+        let now = ts(fetched_at.as_second() + 60);
+        let report = crate::cli_refresh::Report {
+            config_dir: profile.config_dir.clone(),
+            usage: crate::appcache::AppUsage {
+                session: Some(Metric {
+                    percent: Some(19.0),
+                    resets_at: None,
+                }),
+                fetched_at: Some(now),
+                ..Default::default()
+            },
+        };
+        let snap = read_merged_or_kayfabe(
+            &[profile],
+            Some(&report),
+            &crate::config::IconFollows::Recent,
+            &dir.join("kayfabe.json"),
+            now,
+        );
+        assert_eq!(session_of(&snap), Some(19.0));
+        assert_eq!(snap.weekly.and_then(|metric| metric.percent), Some(47.0));
+        assert_eq!(snap.weekly_fetched_at, Some(fetched_at));
+        assert_eq!(snap.scoped[0].metric.percent, Some(71.0));
+        assert_eq!(snap.scoped_fetched_at, Some(fetched_at));
+        assert_eq!(snap.written_at, Some(now));
+        assert!(snap.hook_missing);
     }
 
     fn reading(name: &str, snapshot: UsageSnapshot) -> ProfileUsage {
