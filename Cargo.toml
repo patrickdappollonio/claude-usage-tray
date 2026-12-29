@@ -6,7 +6,6 @@ description = "Tray icon showing Claude Code 5-hour and weekly usage, for Linux 
 authors = ["Patrick D'appollonio"]
 license = "MIT"
 repository = "https://github.com/patrickdappollonio/claude-usage-tray"
-homepage = "https://github.com/patrickdappollonio/claude-usage-tray"
 readme = "README.md"
 keywords = ["tray", "statusnotifieritem", "claude", "usage", "menubar"]
 categories = ["command-line-utilities", "gui", "visualization"]
