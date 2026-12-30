@@ -45,6 +45,9 @@ pub enum MenuAction {
     /// Flip the daily update check.
     ToggleCheckUpdates,
     ToggleCliRefresh,
+    ToggleUsageForecast,
+    ToggleConciseNotifications,
+    ShowStatus,
 }
 
 /// Which radio group a selection belongs to.
