@@ -17,10 +17,8 @@
 //! neither side has to assume). On Linux the tray service runs on its own
 //! thread and the main thread *is* the poll loop; on macOS it is the other way
 //! round, because AppKit owns the main thread. Either way the loop waits on an
-//! mpsc channel
-//! with a timeout so that "Check for new data", left-click (a worded usage
-//! summary), "Quit", "Install hook", and interval changes take effect
-//! immediately instead of on the next tick.
+//! mpsc channel with a timeout so menu actions and usage summaries take
+//! effect immediately instead of on the next tick.
 
 mod appcache;
 mod binary;
@@ -85,14 +83,8 @@ fn reset_toast(alert: &ResetAlert) -> (Toast, Channel) {
     )
 }
 
-/// Builds the toast that follows a *user-initiated* action ("Check for new
-/// data", the `Install hook` item, or a left-click status readout). Normal
-/// urgency because the user is waiting for the answer: GNOME files low-urgency
-/// notifications away without a banner and macOS shows passive ones without
-/// one either, which made the click look like it did nothing. Transient, so
-/// it acknowledges the click without piling up in notification history the
-/// way the threshold alerts (deliberately) do, and ephemeral so it never
-/// competes with a threshold alert for the same slot.
+/// User requests need normal urgency for a visible banner. The transient,
+/// ephemeral toast leaves threshold alerts and their history intact.
 fn refresh_toast(body: &str) -> (Toast, Channel) {
     (
         Toast {
@@ -1057,7 +1049,6 @@ enum PostRead {
     Silent,
     /// "Check for new data": report whether the cache moved forward.
     RefreshToast(Option<Box<source::UsageSnapshot>>),
-    /// A left-click: report a worded summary of current usage.
     StatusToast,
 }
 
@@ -1177,7 +1168,11 @@ fn poll_loop(
     // truth as the wall clock advances even when the data does not, so every
     // cycle re-renders this and pushes a refresh on any difference — the
     // "ticker" that keeps `resets in 17 h` honest overnight.
-    let mut last_rendered = ui::tooltip_text(&snapshot, Timestamp::now());
+    let mut last_rendered = ui::tooltip_text(
+        &snapshot,
+        Timestamp::now(),
+        notify_prefs.get().show_usage_forecast,
+    );
     let mut cli_schedule = cli_refresh::Schedule::default();
     let mut cli_report = None;
     let mut manual_refresh_from = None;
@@ -1229,7 +1224,8 @@ fn poll_loop(
             let next = read_usage(kayfabe_path, follows, cli_report.as_ref());
             if ui::snapshot_changed(&snapshot, &next) {
                 handle.set_snapshot(next.clone());
-                last_rendered = ui::tooltip_text(&next, Timestamp::now());
+                last_rendered =
+                    ui::tooltip_text(&next, Timestamp::now(), prefs.show_usage_forecast);
             }
             snapshot = next;
             continue;
@@ -1265,8 +1261,6 @@ fn poll_loop(
                     None => PostRead::Silent,
                 }
             }
-            // Left-click: re-read (cheap) and show a worded summary of
-            // current usage — never a "did it change" report.
             Ok(Wake::ShowStatus) => PostRead::StatusToast,
             // The timer expired: re-read silently.
             Err(RecvTimeoutError::Timeout) => PostRead::Silent,
@@ -1324,7 +1318,7 @@ fn poll_loop(
                 ));
             }
             PostRead::StatusToast => {
-                notify_refresh(&ui::status_message(&next, Timestamp::now()));
+                notify_refresh(&ui::status_message(&next, Timestamp::now(), &prefs));
             }
             PostRead::Silent => {}
         }
@@ -1334,7 +1328,7 @@ fn poll_loop(
         // data still needs a repaint once `resets in 17 h` should read
         // `resets in 16 h`. Comparing the rendered lines (rather than always
         // refreshing) keeps the actual pushes to about one a minute.
-        let rendered = ui::tooltip_text(&snapshot, Timestamp::now());
+        let rendered = ui::tooltip_text(&snapshot, Timestamp::now(), prefs.show_usage_forecast);
         if rendered != last_rendered {
             if !pushed {
                 handle.refresh();

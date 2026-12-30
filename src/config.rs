@@ -14,6 +14,8 @@
 //! icon_style = "color"
 //! check_updates = true
 //! cli_refresh = true
+//! show_usage_forecast = false
+//! concise_notifications = false
 //! icon_follows = "recent"
 //! ```
 //!
@@ -196,6 +198,9 @@ pub struct Config {
     pub check_updates: bool,
     /// Whether the tray runs Claude Code's `/usage` on a timer and on demand.
     pub cli_refresh: bool,
+    /// Include pace estimates in the on-demand usage summary.
+    pub show_usage_forecast: bool,
+    pub concise_notifications: bool,
     /// Which profile drives the icon when there is more than one.
     pub icon_follows: IconFollows,
 }
@@ -212,6 +217,8 @@ impl Default for Config {
             icon_style: IconStyle::default(),
             check_updates: true,
             cli_refresh: true,
+            show_usage_forecast: false,
+            concise_notifications: false,
             icon_follows: IconFollows::default(),
         }
     }
@@ -347,6 +354,14 @@ pub fn parse_config(body: &str) -> Config {
             .get("cli_refresh")
             .and_then(|value| value.as_bool())
             .unwrap_or(defaults.cli_refresh),
+        show_usage_forecast: table
+            .get("show_usage_forecast")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(defaults.show_usage_forecast),
+        concise_notifications: table
+            .get("concise_notifications")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(defaults.concise_notifications),
         icon_follows: table
             .get("icon_follows")
             .and_then(|value| value.as_str())
@@ -355,9 +370,7 @@ pub fn parse_config(body: &str) -> Config {
     }
 }
 
-/// Renders a config back to TOML. Written by hand rather than through a
-/// serializer: the schema is three scalars and a small integer list, and this
-/// keeps the `toml` dependency to its parser half.
+/// Handwritten so the `toml` dependency only needs its parser.
 pub fn render_config(config: &Config) -> String {
     let thresholds = config
         .notify_thresholds
@@ -368,7 +381,7 @@ pub fn render_config(config: &Config) -> String {
     let mut body = format!(
         "refresh_secs = {}\nlaunch_at_login = {}\nnotify_thresholds = [{}]\n\
          notify_on_reset = {}\nnotify_weekly = {}\nnotify_models = {}\n\
-         icon_style = \"{}\"\ncheck_updates = {}\ncli_refresh = {}\n",
+         icon_style = \"{}\"\ncheck_updates = {}\ncli_refresh = {}\nshow_usage_forecast = {}\nconcise_notifications = {}\n",
         config.refresh_secs,
         config.launch_at_login,
         thresholds,
@@ -377,7 +390,9 @@ pub fn render_config(config: &Config) -> String {
         config.notify_models,
         config.icon_style.as_str(),
         config.check_updates,
-        config.cli_refresh
+        config.cli_refresh,
+        config.show_usage_forecast,
+        config.concise_notifications
     );
     if config.icon_follows != IconFollows::default() {
         // A JSON string literal is also a valid TOML basic string, and a
@@ -495,6 +510,8 @@ mod tests {
                 icon_style: IconStyle::default(),
                 check_updates: true,
                 cli_refresh: true,
+                show_usage_forecast: false,
+                concise_notifications: false,
                 icon_follows: IconFollows::Recent,
             }
         );
@@ -763,6 +780,8 @@ mod tests {
             icon_style: IconStyle::MonoAuto,
             check_updates: false,
             cli_refresh: false,
+            show_usage_forecast: true,
+            concise_notifications: true,
             icon_follows: IconFollows::Profile("work \"quoted\"".into()),
         };
         assert_eq!(parse_config(&render_config(&config)), config);
@@ -823,6 +842,8 @@ mod tests {
             icon_style: IconStyle::MonoLight,
             check_updates: false,
             cli_refresh: false,
+            show_usage_forecast: true,
+            concise_notifications: true,
             icon_follows: IconFollows::Highest,
         };
         save_to(&path, &config).expect("save succeeds");

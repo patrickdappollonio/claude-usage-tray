@@ -187,10 +187,7 @@ where
                 }
             }
 
-            // Clicks open the menu, handled entirely by AppKit via
-            // `with_menu_on_left_click(true)`; nothing to do here. The worded
-            // usage summary that Linux toasts on left click is redundant on
-            // macOS because the opened menu leads with the same info rows.
+            // AppKit opens the menu on either click.
             Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click { .. })) => {}
 
             Event::UserEvent(UserEvent::Menu(event)) => tray.on_menu_event(event.id.as_ref()),

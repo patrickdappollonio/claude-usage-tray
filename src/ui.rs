@@ -35,8 +35,7 @@ pub enum Wake {
     Refresh,
     CliRefreshed(Option<crate::cli_refresh::Report>),
     CliRefreshChanged,
-    /// Left-click: re-read the cache (cheap, no "did it change" toast) and
-    /// show a transient, worded summary of the current usage instead.
+    /// Re-read the cache without requesting a CLI refresh.
     ShowStatus,
     /// The refresh interval changed: re-arm the timer with the new value
     /// instead of finishing the current (possibly 60 s) wait. Not a refresh —
@@ -95,24 +94,28 @@ pub fn reset_suffix(at: Timestamp, now: Timestamp) -> Option<String> {
 /// The time left until `at`, as `<1 min`, `45 min`, `17 h` or `3 d`; `None`
 /// once it has passed. See [`reset_suffix`].
 fn reset_countdown(at: Timestamp, now: Timestamp) -> Option<String> {
+    countdown(at, now, false)
+}
+
+fn countdown(at: Timestamp, now: Timestamp, concise: bool) -> Option<String> {
     let secs = at.as_second() - now.as_second();
     if secs <= 0 {
         None
     } else if secs < 60 {
-        Some("<1 min".to_string())
+        Some(if concise { "<1m" } else { "<1 min" }.to_string())
     } else {
-        Some(humanize_age(secs))
+        Some(duration_text(secs, concise))
     }
 }
 
 /// `Session: 42% · resets in 3 h`
-pub fn session_line(metric: Option<&Metric>, now: Timestamp) -> String {
-    metric_line("Session", metric, now)
+pub fn session_line(metric: Option<&Metric>, now: Timestamp, concise: bool) -> String {
+    metric_line("Session", metric, now, concise)
 }
 
 /// `Weekly: 61% · resets in 3 d`
-pub fn weekly_line(metric: Option<&Metric>, now: Timestamp) -> String {
-    metric_line("Weekly", metric, now)
+pub fn weekly_line(metric: Option<&Metric>, now: Timestamp, concise: bool) -> String {
+    metric_line("Weekly", metric, now, concise)
 }
 
 /// `Fable weekly: 71% · resets in 12 h` — one per-model bucket from the
@@ -125,15 +128,19 @@ pub fn scoped_line(
     scoped: &crate::appcache::ScopedMetric,
     fetched_at: Option<Timestamp>,
     now: Timestamp,
+    concise: bool,
 ) -> String {
     let line = metric_line(
         &format!("{} weekly", scoped.name),
         Some(&scoped.metric),
         now,
+        concise,
     );
     match fetched_at {
         Some(at) if age_secs(at, now) > SCOPED_AGE_SUFFIX_SECS => {
-            format!("{line} · as of {} ago", humanize_age(age_secs(at, now)))
+            let age = duration_text(age_secs(at, now), concise);
+            let separator = if concise { ", " } else { " · " };
+            format!("{line}{separator}as of {age} ago")
         }
         _ => line,
     }
@@ -142,7 +149,7 @@ pub fn scoped_line(
 /// Age beyond which a scoped row admits how old its data is.
 const SCOPED_AGE_SUFFIX_SECS: i64 = 3600;
 
-fn metric_line(label: &str, metric: Option<&Metric>, now: Timestamp) -> String {
+fn metric_line(label: &str, metric: Option<&Metric>, now: Timestamp, concise: bool) -> String {
     let Some(metric) = metric else {
         return format!("{label}: no data");
     };
@@ -151,8 +158,9 @@ fn metric_line(label: &str, metric: Option<&Metric>, now: Timestamp) -> String {
         // Em dash: the window exists in the cache but carries no percentage.
         None => "—".to_string(),
     };
-    match metric.resets_at.and_then(|at| reset_suffix(at, now)) {
-        Some(suffix) => format!("{label}: {percent} · {suffix}"),
+    match metric.resets_at.and_then(|at| countdown(at, now, concise)) {
+        Some(time) if concise => format!("{label}: {percent}, resets in {time}"),
+        Some(time) => format!("{label}: {percent} · resets in {time}"),
         None => format!("{label}: {percent}"),
     }
 }
@@ -175,18 +183,24 @@ fn age_secs(at: Timestamp, now: Timestamp) -> i64 {
 /// an hour, whole hours (rounded to the nearest) up to two days, whole days
 /// beyond that.
 fn humanize_age(secs: i64) -> String {
+    duration_text(secs, false)
+}
+
+fn duration_text(secs: i64, concise: bool) -> String {
     const HOUR: i64 = 3600;
     const DAY: i64 = 86_400;
     if secs < HOUR {
-        return format!("{} min", secs / 60);
+        let unit = if concise { "m" } else { " min" };
+        return format!("{}{unit}", secs / 60);
     }
     // Rounded, not truncated: 119 minutes is much better described as "2 h"
     // than as "1 h".
     let hours = (secs + HOUR / 2) / HOUR;
+    let space = if concise { "" } else { " " };
     if hours < 48 {
-        format!("{hours} h")
+        format!("{hours}{space}h")
     } else {
-        format!("{} d", (secs + DAY / 2) / DAY)
+        format!("{}{space}d", (secs + DAY / 2) / DAY)
     }
 }
 
@@ -217,17 +231,36 @@ pub fn status_line(snapshot: &UsageSnapshot, now: Timestamp) -> String {
     }
 }
 
-/// One snapshot's info rows: session, weekly, any per-model scoped rows, then
-/// the freshness line. The session row is left out for an account without a
-/// 5-hour limit, where "no data" would read as a fault.
-pub fn info_lines(snapshot: &UsageSnapshot, now: Timestamp) -> Vec<String> {
+fn usage_lines(snapshot: &UsageSnapshot, now: Timestamp, concise: bool) -> Vec<String> {
     let mut lines = Vec::new();
-    if !snapshot.has_no_session_limit() {
-        lines.push(session_line(snapshot.session.as_ref(), now));
+    let scoped_only = concise
+        && [&snapshot.session, &snapshot.weekly]
+            .into_iter()
+            .all(|metric| metric.as_ref().is_none_or(|m| m.percent.is_none()));
+    if !scoped_only {
+        if !snapshot.has_no_session_limit() {
+            lines.push(session_line(snapshot.session.as_ref(), now, concise));
+        }
+        lines.push(weekly_line(snapshot.weekly.as_ref(), now, concise));
     }
-    lines.push(weekly_line(snapshot.weekly.as_ref(), now));
     for scoped in &snapshot.scoped {
-        lines.push(scoped_line(scoped, snapshot.scoped_fetched_at, now));
+        if scoped_only && scoped.metric.percent.is_none() {
+            continue;
+        }
+        lines.push(scoped_line(
+            scoped,
+            snapshot.scoped_fetched_at,
+            now,
+            concise,
+        ));
+    }
+    lines
+}
+
+fn info_lines(snapshot: &UsageSnapshot, now: Timestamp, show_forecast: bool) -> Vec<String> {
+    let mut lines = usage_lines(snapshot, now, false);
+    if show_forecast {
+        lines.extend(forecast_lines(snapshot, now, false));
     }
     lines.push(status_line(snapshot, now));
     lines
@@ -242,16 +275,16 @@ pub fn profile_heading(profile: &ProfileUsage) -> String {
 
 /// All the info rows joined with newlines, for the tooltip body. With more
 /// than one profile, each gets its heading and its own rows.
-pub fn tooltip_text(snapshot: &UsageSnapshot, now: Timestamp) -> String {
+pub fn tooltip_text(snapshot: &UsageSnapshot, now: Timestamp, show_forecast: bool) -> String {
     if snapshot.profiles.is_empty() {
-        return info_lines(snapshot, now).join("\n");
+        return info_lines(snapshot, now, show_forecast).join("\n");
     }
     snapshot
         .profiles
         .iter()
         .map(|profile| {
             let mut lines = vec![profile_heading(profile)];
-            lines.extend(info_lines(&profile.snapshot, now));
+            lines.extend(info_lines(&profile.snapshot, now, show_forecast));
             lines.join("\n")
         })
         .collect::<Vec<_>>()
@@ -369,35 +402,240 @@ fn status_clause(noun: &str, metric: Option<&Metric>, now: Timestamp) -> Option<
     }
 }
 
-/// Body of the notification shown after a left-click: a worded readout of the
-/// current usage rather than a "did the cache change" report.
-///
-/// Pure so every combination of known/unknown/stale is unit-testable. Unlike
-/// [`refresh_message`], this never compares against a previous snapshot — a
-/// left-click re-reads the cache but does not care whether it moved.
-pub fn status_message(snapshot: &UsageSnapshot, now: Timestamp) -> String {
-    if !snapshot.profiles.is_empty() {
-        // One sentence per profile, each introduced by its name.
-        return snapshot
-            .profiles
-            .iter()
-            .map(|profile| {
-                format!(
-                    "{}: {}",
-                    profile.name,
-                    status_message(&profile.snapshot, now)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+enum TimeStyle {
+    Sentence,
+    Menu,
+    Concise,
+}
+
+fn forecast_time(secs: i64, style: TimeStyle) -> String {
+    let (prefix, separator, minute, hour, day) = match style {
+        TimeStyle::Sentence => ("about ", " and ", " minute", " hour", " day"),
+        TimeStyle::Menu => ("~", " ", " min", " h", " d"),
+        TimeStyle::Concise => ("~", "", "m", "h", "d"),
+    };
+    let minutes = secs / 60;
+    if minutes == 0 {
+        return match style {
+            TimeStyle::Sentence => "under a minute".into(),
+            _ => format!("under 1{minute}"),
+        };
     }
+    let hours = minutes / 60;
+    let (major, minor, units) = match hours {
+        0 => (minutes, 0, (minute, "")),
+        1..24 => (hours, minutes % 60, (hour, minute)),
+        _ => (hours / 24, hours % 24, (day, hour)),
+    };
+    let part = |amount, unit| {
+        let suffix = if matches!(style, TimeStyle::Sentence) && amount != 1 {
+            "s"
+        } else {
+            ""
+        };
+        format!("{amount}{unit}{suffix}")
+    };
+    let mut time = format!("{prefix}{}", part(major, units.0));
+    if minor > 0 {
+        time.push_str(separator);
+        time.push_str(&part(minor, units.1));
+    }
+    time
+}
+
+enum Forecast {
+    Lasts,
+    RunsOutIn(i64),
+}
+
+fn forecast(
+    metric: Option<&Metric>,
+    fetched_at: Option<Timestamp>,
+    now: Timestamp,
+    window_secs: i64,
+) -> Option<Forecast> {
+    let metric = metric?;
+    let percent = metric.percent?;
+    let remaining = metric.resets_at?.as_second() - now.as_second();
+    if !(1..window_secs).contains(&remaining)
+        || !(0.0..100.0).contains(&percent)
+        || percent.round() == 100.0
+        || crate::source::classify(fetched_at, now) != SnapshotState::Fresh
+    {
+        return None;
+    }
+    let age = fetched_at.map_or(0, |at| age_secs(at, now));
+    let elapsed = (window_secs - remaining - age) as f64;
+    if elapsed <= 0.0 {
+        return None;
+    }
+    if percent * window_secs as f64 <= elapsed * 100.0 {
+        return Some(Forecast::Lasts);
+    }
+    let until_limit = elapsed * (100.0 - percent) / percent - age as f64;
+    (until_limit > 0.0).then_some(Forecast::RunsOutIn(until_limit as i64))
+}
+
+fn forecasts(snapshot: &UsageSnapshot, now: Timestamp) -> [Option<Forecast>; 2] {
+    if snapshot.state != SnapshotState::Fresh {
+        return [None, None];
+    }
+    [
+        forecast(
+            snapshot.session.as_ref(),
+            snapshot.session_fetched_at,
+            now,
+            5 * 3600,
+        ),
+        forecast(
+            snapshot.weekly.as_ref(),
+            snapshot.weekly_fetched_at,
+            now,
+            7 * 24 * 3600,
+        ),
+    ]
+}
+
+fn forecast_lines(snapshot: &UsageSnapshot, now: Timestamp, concise: bool) -> Vec<String> {
+    let names = ["Session", if concise { "Weekly" } else { "Weekly quota" }];
+    names
+        .into_iter()
+        .zip(forecasts(snapshot, now))
+        .filter_map(|(name, estimate)| {
+            Some(match estimate? {
+                Forecast::Lasts if concise => format!("{name}: on pace"),
+                Forecast::Lasts => format!("{name} should last until reset"),
+                Forecast::RunsOutIn(secs) if concise => {
+                    format!("{name} left: {}", forecast_time(secs, TimeStyle::Concise))
+                }
+                Forecast::RunsOutIn(secs) => format!(
+                    "{name} may run out in {}",
+                    forecast_time(secs, TimeStyle::Menu)
+                ),
+            })
+        })
+        .collect()
+}
+
+fn forecast_sentence(snapshot: &UsageSnapshot, now: Timestamp) -> Option<String> {
+    use Forecast::{Lasts, RunsOutIn};
+    let time = |secs| forecast_time(secs, TimeStyle::Sentence);
+    let clause = match forecasts(snapshot, now) {
+        [None, None] => return None,
+        [Some(Lasts), Some(Lasts)] => "both quotas should last until reset".to_string(),
+        [Some(Lasts), None] => "your session quota should last until reset".to_string(),
+        [None, Some(Lasts)] => "your weekly quota should last until reset".to_string(),
+        [Some(RunsOutIn(session)), Some(RunsOutIn(weekly))] => format!(
+            "you’ll reach your session limit in {} and your weekly limit in {}",
+            time(session),
+            time(weekly)
+        ),
+        [Some(RunsOutIn(secs)), None] => {
+            format!("you’ll reach your session limit in {}", time(secs))
+        }
+        [None, Some(RunsOutIn(secs))] => {
+            format!("you’ll reach your weekly limit in {}", time(secs))
+        }
+        [Some(RunsOutIn(secs)), Some(Lasts)] => format!(
+            "you’ll reach your session limit in {}, but your weekly quota should last until reset",
+            time(secs)
+        ),
+        [Some(Lasts), Some(RunsOutIn(secs))] => format!(
+            "you’ll reach your weekly limit in {}, but your session quota should last until reset",
+            time(secs)
+        ),
+    };
+    Some(format!("At this pace, {clause}."))
+}
+
+fn reached_lines(snapshot: &UsageSnapshot, now: Timestamp, concise: bool) -> Vec<&'static str> {
+    if snapshot.state != SnapshotState::Fresh {
+        return Vec::new();
+    }
+    let reached = |metric: Option<&Metric>, fetched_at| {
+        metric.is_some_and(|m| {
+            m.percent.is_some_and(|p| p.is_finite() && p >= 100.0)
+                && m.resets_at.is_none_or(|at| at > now)
+        }) && crate::source::classify(fetched_at, now) == SnapshotState::Fresh
+    };
+    let session = reached(snapshot.session.as_ref(), snapshot.session_fetched_at);
+    let weekly = reached(snapshot.weekly.as_ref(), snapshot.weekly_fetched_at);
+    match (session, weekly, concise) {
+        (false, false, _) => vec![],
+        (true, true, true) => vec!["Session limit reached.", "Weekly limit reached."],
+        (true, false, true) => vec!["Session limit reached."],
+        (false, true, true) => vec!["Weekly limit reached."],
+        (true, true, false) => vec!["You’ve reached your session and weekly limits."],
+        (true, false, false) => vec!["You’ve reached your session limit."],
+        (false, true, false) => vec!["You’ve reached your weekly limit."],
+    }
+}
+
+/// On-demand usage summary. Unlike [`refresh_message`], it doesn't compare snapshots.
+pub fn status_message(snapshot: &UsageSnapshot, now: Timestamp, prefs: &NotifyPrefs) -> String {
+    let mut usage = Vec::new();
+    let mut reached = Vec::new();
+    let mut estimates = Vec::new();
+    let mut append = |name: Option<&str>, reading: &UsageSnapshot| {
+        let label = name.map(|n| format!("{n}: ")).unwrap_or_default();
+        let mut lines = if prefs.concise_notifications && reading.state != SnapshotState::Missing {
+            usage_lines(reading, now, true)
+        } else {
+            Vec::new()
+        };
+        let summary = if lines.is_empty() {
+            status_sentence(reading, now)
+        } else {
+            if reading.state == SnapshotState::Stale {
+                lines.push(status_line(reading, now));
+            }
+            for line in &mut lines {
+                line.push('.');
+            }
+            lines.join("\n")
+        };
+        usage.push(format!("{label}{summary}"));
+        if prefs.show_usage_forecast {
+            reached.extend(
+                reached_lines(reading, now, prefs.concise_notifications)
+                    .into_iter()
+                    .map(|line| format!("{label}{line}")),
+            );
+            if prefs.concise_notifications {
+                estimates.extend(
+                    forecast_lines(reading, now, true)
+                        .into_iter()
+                        .map(|line| format!("{label}{line}.")),
+                );
+            } else if let Some(sentence) = forecast_sentence(reading, now) {
+                estimates.push(format!("{label}{sentence}"));
+            }
+        }
+    };
+    if snapshot.profiles.is_empty() {
+        append(None, snapshot);
+    } else {
+        for profile in &snapshot.profiles {
+            append(Some(&profile.name), &profile.snapshot);
+        }
+    }
+    usage.extend(reached);
+    usage.extend(estimates);
+    let separator = if prefs.concise_notifications || !snapshot.profiles.is_empty() {
+        "\n"
+    } else {
+        " "
+    };
+    usage.join(separator)
+}
+
+fn status_sentence(snapshot: &UsageSnapshot, now: Timestamp) -> String {
     if snapshot.state == SnapshotState::Missing {
         return "No usage data — install the statusline hook.".to_string();
     }
 
     let session = status_clause("5-hour session", snapshot.session.as_ref(), now);
     let weekly = status_clause("weekly limit", snapshot.weekly.as_ref(), now);
-
     let mut sentence = match (session, weekly) {
         (Some(session), Some(weekly)) => format!("You've used {session} and {weekly}."),
         (Some(session), None) => format!("You've used {session}; weekly usage is unknown."),
@@ -405,10 +643,7 @@ pub fn status_message(snapshot: &UsageSnapshot, now: Timestamp) -> String {
             format!("You've used {weekly}.")
         }
         (None, Some(weekly)) => format!("You've used {weekly}; session usage is unknown."),
-        (None, None) => {
-            "Claude hasn't reported any usage yet — open Claude Code and send a prompt to update."
-                .to_string()
-        }
+        (None, None) => String::new(),
     };
 
     for scoped in &snapshot.scoped {
@@ -417,8 +652,16 @@ pub fn status_message(snapshot: &UsageSnapshot, now: Timestamp) -> String {
             Some(&scoped.metric),
             now,
         ) {
-            sentence.push_str(&format!(" You've used {clause}."));
+            if !sentence.is_empty() {
+                sentence.push(' ');
+            }
+            sentence.push_str(&format!("You've used {clause}."));
         }
+    }
+    if sentence.is_empty() {
+        sentence.push_str(
+            "Claude hasn't reported any usage yet — open Claude Code and send a prompt to update.",
+        );
     }
 
     if snapshot.state == SnapshotState::Stale
@@ -448,7 +691,9 @@ pub fn snapshot_changed(a: &UsageSnapshot, b: &UsageSnapshot) -> bool {
     a.state != b.state
         || a.written_at != b.written_at
         || a.session != b.session
+        || a.session_fetched_at != b.session_fetched_at
         || a.weekly != b.weekly
+        || a.weekly_fetched_at != b.weekly_fetched_at
         || a.scoped != b.scoped
         || a.scoped_fetched_at != b.scoped_fetched_at
         || a.hook_missing != b.hook_missing
@@ -1078,6 +1323,9 @@ pub struct NotifyPrefs {
     pub weekly: bool,
     /// Whether the thresholds also alert on each per-model weekly window.
     pub models: bool,
+    /// The poll loop tracks time remaining in the visible forecast.
+    pub show_usage_forecast: bool,
+    pub concise_notifications: bool,
 }
 
 impl NotifyPrefs {
@@ -1087,6 +1335,8 @@ impl NotifyPrefs {
             on_reset: config.notify_on_reset,
             weekly: config.notify_weekly,
             models: config.notify_models,
+            show_usage_forecast: config.show_usage_forecast,
+            concise_notifications: config.concise_notifications,
         }
     }
 }
@@ -1468,17 +1718,15 @@ impl TrayCore {
         self.settings.appearance.resolved()
     }
 
-    /// The tooltip body: the same three lines the menu opens with.
+    /// The tooltip mirrors the menu’s usage rows.
     pub fn tooltip(&self) -> String {
-        tooltip_text(&self.snapshot, Timestamp::now())
+        tooltip_text(
+            &self.snapshot,
+            Timestamp::now(),
+            self.settings.config.show_usage_forecast,
+        )
     }
 
-    /// Left-click: show a worded summary of current usage. Unlike "Check for
-    /// new data" this never reports whether the cache moved.
-    ///
-    /// Linux-only in practice: on macOS every click opens the menu (the menu
-    /// bar convention), whose info rows already carry this summary.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn clicked(&self) {
         self.send(Wake::ShowStatus);
     }
@@ -1641,6 +1889,17 @@ impl TrayCore {
             MenuAction::ToggleNotifyModels => self.toggle_notify_models(),
             MenuAction::ToggleCheckUpdates => self.toggle_check_updates(),
             MenuAction::ToggleCliRefresh => self.toggle_cli_refresh(),
+            MenuAction::ToggleUsageForecast => {
+                self.settings.config.show_usage_forecast =
+                    !self.settings.config.show_usage_forecast;
+                self.apply_notify_change();
+            }
+            MenuAction::ToggleConciseNotifications => {
+                self.settings.config.concise_notifications =
+                    !self.settings.config.concise_notifications;
+                self.apply_notify_change();
+            }
+            MenuAction::ShowStatus => self.clicked(),
             MenuAction::RestartToUpdate => self.restart_to_update(),
         }
     }
@@ -1712,9 +1971,10 @@ impl TrayCore {
     /// be pinned by a test.
     pub fn menu_with(&self, now: Timestamp, env: MenuEnv) -> Vec<MenuRow> {
         let mut rows = Vec::new();
+        let show_forecast = self.settings.config.show_usage_forecast;
         if self.snapshot.profiles.is_empty() {
             rows.extend(
-                info_lines(&self.snapshot, now)
+                info_lines(&self.snapshot, now, show_forecast)
                     .into_iter()
                     .map(MenuRow::info),
             );
@@ -1726,7 +1986,7 @@ impl TrayCore {
                 }
                 rows.push(MenuRow::info(profile_heading(profile)));
                 rows.extend(
-                    info_lines(&profile.snapshot, now)
+                    info_lines(&profile.snapshot, now, show_forecast)
                         .into_iter()
                         .map(MenuRow::info),
                 );
@@ -1755,8 +2015,16 @@ impl TrayCore {
                 MenuAction::OpenUrl(update.url.clone()),
             ));
         }
+        rows.push(self.settings_menu(env));
+        if cfg!(target_os = "macos")
+            && (show_forecast || self.settings.config.concise_notifications)
+        {
+            rows.push(MenuRow::action(
+                "Show usage summary",
+                MenuAction::ShowStatus,
+            ));
+        }
         rows.extend([
-            self.settings_menu(env),
             MenuRow::action("Check for new data", MenuAction::Refresh),
             MenuRow::action("Quit", MenuAction::Quit),
         ]);
@@ -1889,6 +2157,18 @@ impl TrayCore {
             checked: self.settings.config.cli_refresh,
             enabled: can_persist,
         });
+        rows.push(MenuRow::Check {
+            label: "Show usage forecast".into(),
+            action: MenuAction::ToggleUsageForecast,
+            checked: self.settings.config.show_usage_forecast,
+            enabled: can_persist,
+        });
+        rows.push(MenuRow::Check {
+            label: "Use concise notifications".into(),
+            action: MenuAction::ToggleConciseNotifications,
+            checked: self.settings.config.concise_notifications,
+            enabled: can_persist,
+        });
         MenuRow::SubMenu {
             label: "Settings".into(),
             rows,
@@ -2006,7 +2286,7 @@ mod tests {
     fn session_line_with_percent_and_reset() {
         let m = metric(Some(42.0), Some(BASE + 1000));
         assert_eq!(
-            session_line(Some(&m), ts(BASE)),
+            session_line(Some(&m), ts(BASE), false),
             "Session: 42% · resets in 16 min"
         );
     }
@@ -2015,7 +2295,7 @@ mod tests {
     fn session_line_rounds_fractional_percent() {
         let m = metric(Some(61.5), Some(BASE + 1000));
         assert_eq!(
-            session_line(Some(&m), ts(BASE)),
+            session_line(Some(&m), ts(BASE), false),
             "Session: 62% · resets in 16 min"
         );
     }
@@ -2023,14 +2303,14 @@ mod tests {
     #[test]
     fn session_line_without_reset_omits_reset_clause() {
         let m = metric(Some(42.0), None);
-        assert_eq!(session_line(Some(&m), ts(BASE)), "Session: 42%");
+        assert_eq!(session_line(Some(&m), ts(BASE), false), "Session: 42%");
     }
 
     #[test]
     fn session_line_without_percent_uses_dash() {
         let m = metric(None, Some(BASE + 1000));
         assert_eq!(
-            session_line(Some(&m), ts(BASE)),
+            session_line(Some(&m), ts(BASE), false),
             "Session: — · resets in 16 min"
         );
     }
@@ -2040,19 +2320,19 @@ mod tests {
         // A stale cache keeps reporting the old window: percentage already
         // zeroed by the readers, countdown gone rather than counting up.
         let m = metric(Some(0.0), Some(BASE - 3600));
-        assert_eq!(session_line(Some(&m), ts(BASE)), "Session: 0%");
+        assert_eq!(session_line(Some(&m), ts(BASE), false), "Session: 0%");
     }
 
     #[test]
     fn session_line_absent_metric_is_no_data() {
-        assert_eq!(session_line(None, ts(BASE)), "Session: no data");
+        assert_eq!(session_line(None, ts(BASE), false), "Session: no data");
     }
 
     #[test]
     fn weekly_line_uses_weekly_label() {
         let m = metric(Some(61.0), Some(BASE + 12 * 3600));
         assert_eq!(
-            weekly_line(Some(&m), ts(BASE)),
+            weekly_line(Some(&m), ts(BASE), false),
             "Weekly: 61% · resets in 12 h"
         );
     }
@@ -2097,6 +2377,7 @@ mod tests {
             &fable(71.0, Some(BASE + 12 * 3600)),
             Some(ts(BASE - 30)),
             ts(BASE),
+            false,
         );
         assert_eq!(line, "Fable weekly: 71% · resets in 12 h");
     }
@@ -2107,6 +2388,7 @@ mod tests {
             &fable(71.0, Some(BASE + 12 * 3600)),
             Some(ts(BASE - 2 * 3600)),
             ts(BASE),
+            false,
         );
         assert_eq!(line, "Fable weekly: 71% · resets in 12 h · as of 2 h ago");
     }
@@ -2117,6 +2399,7 @@ mod tests {
             &fable(71.0, Some(BASE + 12 * 3600)),
             Some(ts(BASE - 1800)),
             ts(BASE),
+            false,
         );
         assert!(!line.contains("as of"), "{line}");
     }
@@ -2128,12 +2411,34 @@ mod tests {
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         s.scoped = vec![fable(71.0, Some(BASE + 12 * 3600))];
         s.scoped_fetched_at = Some(ts(BASE - 30));
-        let tooltip = tooltip_text(&s, ts(BASE));
+        let tooltip = tooltip_text(&s, ts(BASE), false);
         let lines: Vec<&str> = tooltip.lines().collect();
         assert_eq!(lines.len(), 4);
         assert!(lines[1].starts_with("Weekly:"), "{tooltip}");
         assert_eq!(lines[2], "Fable weekly: 71% · resets in 12 h");
         assert!(lines[3].starts_with("Updated"), "{tooltip}");
+    }
+
+    fn summary_prefs(show_usage_forecast: bool, concise_notifications: bool) -> NotifyPrefs {
+        NotifyPrefs {
+            show_usage_forecast,
+            concise_notifications,
+            ..prefs(&[])
+        }
+    }
+
+    #[test]
+    fn status_message_reports_scoped_usage_without_primary_windows() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.scoped = vec![fable(71.0, Some(BASE + 12 * 3600))];
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, false)),
+            "You've used 71% of your Fable weekly limit (resets in 12 h)."
+        );
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, true)),
+            "Fable weekly: 71%, resets in 12h."
+        );
     }
 
     #[test]
@@ -2143,10 +2448,14 @@ mod tests {
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         s.scoped = vec![fable(71.0, Some(BASE + 12 * 3600))];
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session (resets in 16 min) and 33% \
              of your weekly limit (resets in 12 h). You've used 71% of your \
              Fable weekly limit (resets in 12 h)."
+        );
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, true)),
+            "Session: 32%, resets in 16m.\nWeekly: 33%, resets in 12h.\nFable weekly: 71%, resets in 12h.\nSession: on pace.\nWeekly: on pace."
         );
     }
 
@@ -2293,7 +2602,7 @@ mod tests {
         s.session = Some(metric(Some(42.0), Some(BASE + 1000)));
         s.weekly = Some(metric(Some(61.0), Some(BASE + 1000)));
         assert_eq!(
-            tooltip_text(&s, ts(BASE)),
+            tooltip_text(&s, ts(BASE), false),
             "Session: 42% · resets in 16 min\nWeekly: 61% · resets in 16 min\nUpdated by Claude Code CLI just now"
         );
     }
@@ -2303,7 +2612,7 @@ mod tests {
         let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
         s.weekly = Some(metric(Some(12.0), Some(BASE + 1000)));
         assert_eq!(
-            tooltip_text(&s, ts(BASE)),
+            tooltip_text(&s, ts(BASE), false),
             "Weekly: 12% · resets in 16 min\nUpdated by Claude Code CLI just now"
         );
     }
@@ -2312,7 +2621,7 @@ mod tests {
     fn tooltip_with_neither_window_still_says_no_data_for_both() {
         let s = snapshot(SnapshotState::Fresh, Some(BASE));
         assert_eq!(
-            tooltip_text(&s, ts(BASE)),
+            tooltip_text(&s, ts(BASE), false),
             "Session: no data\nWeekly: no data\nUpdated by Claude Code CLI just now"
         );
     }
@@ -2451,7 +2760,7 @@ mod tests {
     fn status_message_missing_points_at_the_hook() {
         let s = snapshot(SnapshotState::Missing, None);
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "No usage data — install the statusline hook."
         );
     }
@@ -2462,10 +2771,209 @@ mod tests {
         s.session = Some(metric(Some(32.0), Some(BASE + 1000)));
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session (resets in 16 min) and 33% \
              of your weekly limit (resets in 12 h)."
         );
+    }
+
+    #[test]
+    fn forecast_counts_down_from_each_windows_sample_time() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE + 9 * 60));
+        s.session = Some(metric(Some(10.0), Some(BASE + 275 * 60)));
+        s.session_fetched_at = Some(ts(BASE));
+        s.weekly = Some(metric(Some(50.0), Some(BASE + 7 * 86400 - 55 * 60)));
+        s.weekly_fetched_at = Some(ts(BASE + 5 * 60));
+        assert_eq!(
+            forecast_lines(&s, ts(BASE + 9 * 60), true),
+            ["Session left: ~3h36m", "Weekly left: ~56m"]
+        );
+    }
+
+    #[test]
+    fn forecast_skips_elapsed_estimates_and_samples_before_the_window() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.session_fetched_at = Some(ts(BASE));
+        for reset_minutes in [295, 301] {
+            s.session = Some(metric(Some(50.0), Some(BASE + reset_minutes * 60)));
+            let now = ts(BASE + 5 * 60);
+            assert_eq!(
+                status_message(&s, now, &summary_prefs(true, false)),
+                status_message(&s, now, &summary_prefs(false, false))
+            );
+        }
+    }
+
+    #[test]
+    fn usage_forecast_tracks_each_window_independently() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.weekly = Some(metric(Some(88.0), Some(BASE + 2 * 86400)));
+        s.session = Some(metric(Some(56.0), Some(BASE + 3 * 3600)));
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
+            "You've used 56% of your 5-hour session (resets in 3 h) and 88% of your weekly limit (resets in 2 d)."
+        );
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, false)),
+            "You've used 56% of your 5-hour session (resets in 3 h) and 88% of your weekly limit (resets in 2 d). At this pace, you’ll reach your session limit in about 1 hour and 34 minutes and your weekly limit in about 16 hours and 21 minutes."
+        );
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(false, true)),
+            "Session: 56%, resets in 3h.\nWeekly: 88%, resets in 2d."
+        );
+        let concise = status_message(&s, ts(BASE), &summary_prefs(true, true));
+        assert_eq!(
+            concise,
+            "Session: 56%, resets in 3h.\nWeekly: 88%, resets in 2d.\nSession left: ~1h34m.\nWeekly left: ~16h21m."
+        );
+        assert_eq!(
+            concise.replace('\n', " "),
+            "Session: 56%, resets in 3h. Weekly: 88%, resets in 2d. Session left: ~1h34m. Weekly left: ~16h21m."
+        );
+        s.session = Some(metric(Some(40.0), Some(BASE + 3 * 3600)));
+        s.weekly_fetched_at = Some(ts(BASE - 3600));
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, false)),
+            "You've used 40% of your 5-hour session (resets in 3 h) and 88% of your weekly limit (resets in 2 d). At this pace, your session quota should last until reset."
+        );
+        s.state = SnapshotState::Stale;
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, false)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false))
+        );
+    }
+
+    #[test]
+    fn standard_forecast_leads_with_the_limit_at_risk() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.weekly = Some(metric(Some(26.0), Some(BASE + 6 * 86400)));
+        assert_eq!(
+            forecast_sentence(&s, ts(BASE)).as_deref(),
+            Some("At this pace, you’ll reach your weekly limit in about 2 days and 20 hours.")
+        );
+        s.session = Some(metric(Some(10.0), Some(BASE + 3 * 3600)));
+        assert_eq!(
+            forecast_sentence(&s, ts(BASE)).as_deref(),
+            Some(
+                "At this pace, you’ll reach your weekly limit in about 2 days and 20 hours, but your session quota should last until reset."
+            )
+        );
+        s.weekly = Some(metric(Some(10.0), Some(BASE + 6 * 86400)));
+        assert_eq!(
+            forecast_sentence(&s, ts(BASE)).as_deref(),
+            Some("At this pace, both quotas should last until reset.")
+        );
+        s.session = Some(metric(Some(99.0), Some(BASE + 4 * 3600)));
+        assert_eq!(
+            forecast_sentence(&s, ts(BASE)).as_deref(),
+            Some(
+                "At this pace, you’ll reach your session limit in under a minute, but your weekly quota should last until reset."
+            )
+        );
+        s.session = None;
+        assert_eq!(
+            forecast_sentence(&s, ts(BASE)).as_deref(),
+            Some("At this pace, your weekly quota should last until reset.")
+        );
+    }
+
+    #[test]
+    fn usage_forecast_skips_a_stale_session_across_cache_and_cli_merges() {
+        use crate::appcache::AppUsage;
+        use crate::source::merge_snapshot;
+
+        let now = ts(BASE);
+        let hook = snapshot(SnapshotState::Fresh, Some(BASE - 10));
+        let cache = AppUsage {
+            session: Some(metric(Some(60.0), Some(BASE + 3 * 3600))),
+            fetched_at: Some(ts(BASE - 3600)),
+            ..Default::default()
+        };
+        let local = merge_snapshot(hook, Some(cache), now);
+        let report = AppUsage {
+            fetched_at: Some(now),
+            ..Default::default()
+        };
+        let merged = merge_snapshot(local, Some(report), now);
+        assert_eq!(merged.state, SnapshotState::Fresh);
+        assert!(merged.session.is_some());
+        assert_eq!(
+            status_message(&merged, now, &summary_prefs(true, true)),
+            "Session: 60%, resets in 3h.\nWeekly: no data."
+        );
+    }
+
+    #[test]
+    fn usage_forecast_weekly_only_matches_the_demo() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.weekly = Some(metric(Some(80.0), Some(BASE + 2 * 86400)));
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(true, false)),
+            "You've used 80% of your weekly limit (resets in 2 d). At this pace, you’ll reach your weekly limit in about 1 day and 6 hours."
+        );
+    }
+
+    #[test]
+    fn reached_limits_precede_any_remaining_forecast() {
+        let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+        s.session = Some(metric(Some(100.0), Some(BASE + 3 * 3600)));
+        s.weekly = Some(metric(Some(80.0), Some(BASE + 2 * 86400)));
+        let standard = |s: &UsageSnapshot| status_message(s, ts(BASE), &summary_prefs(true, false));
+        let concise = |s: &UsageSnapshot| status_message(s, ts(BASE), &summary_prefs(true, true));
+        assert_eq!(
+            standard(&s),
+            "You've used 100% of your 5-hour session (resets in 3 h) and 80% of your weekly limit (resets in 2 d). You’ve reached your session limit. At this pace, you’ll reach your weekly limit in about 1 day and 6 hours."
+        );
+        assert_eq!(
+            concise(&s),
+            "Session: 100%, resets in 3h.\nWeekly: 80%, resets in 2d.\nSession limit reached.\nWeekly left: ~1d6h."
+        );
+        s.weekly = Some(metric(Some(100.0), Some(BASE + 2 * 86400)));
+        assert_eq!(
+            standard(&s),
+            "You've used 100% of your 5-hour session (resets in 3 h) and 100% of your weekly limit (resets in 2 d). You’ve reached your session and weekly limits."
+        );
+        assert_eq!(
+            concise(&s),
+            "Session: 100%, resets in 3h.\nWeekly: 100%, resets in 2d.\nSession limit reached.\nWeekly limit reached."
+        );
+        s.session = None;
+        assert_eq!(
+            standard(&s),
+            "You've used 100% of your weekly limit (resets in 2 d). You’ve reached your weekly limit."
+        );
+        assert_eq!(
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
+            "You've used 100% of your weekly limit (resets in 2 d)."
+        );
+        s.weekly = Some(metric(Some(101.0), Some(BASE + 2 * 86400)));
+        assert_eq!(
+            concise(&s),
+            "Weekly: 101%, resets in 2d.\nWeekly limit reached."
+        );
+    }
+
+    #[test]
+    fn usage_forecast_requires_a_known_open_window_and_available_quota() {
+        for (percent, reset) in [
+            (None, Some(BASE + 3600)),
+            (Some(40.0), None),
+            (Some(40.0), Some(BASE)),
+            (Some(40.0), Some(BASE + 5 * 3600)),
+            (Some(40.0), Some(BASE + 6 * 3600)),
+            (Some(99.5), Some(BASE + 3600)),
+            (Some(100.0), Some(BASE)),
+            (Some(f64::INFINITY), Some(BASE + 3600)),
+            (Some(-1.0), Some(BASE + 3600)),
+        ] {
+            let mut s = snapshot(SnapshotState::Fresh, Some(BASE));
+            s.session = Some(metric(percent, reset));
+            let message = status_message(&s, ts(BASE), &summary_prefs(true, false));
+            assert_eq!(
+                message,
+                status_message(&s, ts(BASE), &summary_prefs(false, false))
+            );
+        }
     }
 
     #[test]
@@ -2474,7 +2982,7 @@ mod tests {
         s.session = Some(metric(Some(32.4), Some(BASE + 1000)));
         s.weekly = Some(metric(Some(32.5), Some(BASE + 1000)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session (resets in 16 min) and 33% \
              of your weekly limit (resets in 16 min)."
         );
@@ -2486,7 +2994,7 @@ mod tests {
         s.session = Some(metric(Some(32.0), Some(BASE + 1000)));
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session (resets in 16 min) and 33% \
              of your weekly limit (resets in 12 h). Claude Code CLI last \
              reported 12 h ago."
@@ -2498,7 +3006,7 @@ mod tests {
         let mut s = snapshot(SnapshotState::Stale, None);
         s.session = Some(metric(Some(32.0), None));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session; weekly usage is unknown."
         );
     }
@@ -2508,7 +3016,7 @@ mod tests {
         let mut s = snapshot(SnapshotState::Fresh, Some(BASE - 30));
         s.session = Some(metric(Some(32.0), Some(BASE + 1000)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session (resets in 16 min); weekly \
              usage is unknown."
         );
@@ -2520,7 +3028,7 @@ mod tests {
         let mut s = snapshot(SnapshotState::Fresh, Some(BASE - 30));
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 33% of your weekly limit (resets in 12 h)."
         );
     }
@@ -2533,7 +3041,7 @@ mod tests {
         s.session = Some(metric(None, Some(BASE + 1000)));
         s.weekly = Some(metric(Some(33.0), Some(BASE + 12 * 3600)));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 33% of your weekly limit (resets in 12 h); session \
              usage is unknown."
         );
@@ -2545,7 +3053,7 @@ mod tests {
         // window is known, but the hook is demonstrably installed and working.
         let s = snapshot(SnapshotState::Fresh, Some(BASE - 30));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "Claude hasn't reported any usage yet — open Claude Code and send a prompt to update."
         );
     }
@@ -2556,7 +3064,7 @@ mod tests {
         s.session = Some(metric(Some(32.0), None));
         s.weekly = Some(metric(Some(33.0), None));
         assert_eq!(
-            status_message(&s, ts(BASE)),
+            status_message(&s, ts(BASE), &summary_prefs(false, false)),
             "You've used 32% of your 5-hour session and 33% of your weekly limit."
         );
     }
@@ -2608,6 +3116,14 @@ mod tests {
         let mut e = a.clone();
         e.weekly = Some(metric(Some(1.0), None));
         assert!(snapshot_changed(&a, &e));
+
+        let mut session_refresh = e.clone();
+        session_refresh.session_fetched_at = Some(ts(BASE - 5));
+        assert!(snapshot_changed(&e, &session_refresh));
+
+        let mut weekly_refresh = e.clone();
+        weekly_refresh.weekly_fetched_at = Some(ts(BASE - 5));
+        assert!(snapshot_changed(&e, &weekly_refresh));
     }
 
     /// All thresholds on, the shipped default.
@@ -3174,9 +3690,9 @@ mod tests {
         // rendered text still changes as `now` advances, which is what the
         // loop's rendered-text comparison keys off.
         let s = all_windows_snapshot();
-        let early = tooltip_text(&s, ts(BASE));
+        let early = tooltip_text(&s, ts(BASE), false);
         assert!(early.contains("resets in 10 min"), "{early}");
-        let later = tooltip_text(&s, ts(BASE + 300));
+        let later = tooltip_text(&s, ts(BASE + 300), false);
         assert!(later.contains("resets in 5 min"), "{later}");
         assert_ne!(early, later);
     }
@@ -3412,6 +3928,62 @@ mod tests {
     }
 
     #[test]
+    fn usage_forecast_checkbox_and_status_request_follow_config() {
+        for (show_forecast, concise) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let config = Config {
+                concise_notifications: concise,
+                show_usage_forecast: show_forecast,
+                ..Config::default()
+            };
+            let mut reading = snapshot(SnapshotState::Fresh, Some(BASE));
+            reading.weekly = Some(metric(Some(80.0), Some(BASE + 2 * 86400)));
+            let (mut core, rx) = core_for(reading.clone(), config, None);
+            let menu = core.menu_with(ts(BASE), all_available());
+            let tooltip = tooltip_text(&reading, ts(BASE), show_forecast);
+            let rows = labels(&menu);
+            assert_eq!(rows[0], "Weekly: 80% · resets in 2 d");
+            assert_eq!(
+                rows[1] == "Weekly quota may run out in ~1 d 6 h",
+                show_forecast
+            );
+            assert_eq!(
+                tooltip,
+                rows[..if show_forecast { 3 } else { 2 }].join("\n")
+            );
+            assert!(submenu(&menu, "Settings").contains(&MenuRow::Check {
+                label: "Show usage forecast".into(),
+                action: MenuAction::ToggleUsageForecast,
+                checked: show_forecast,
+                enabled: true,
+            }));
+            assert!(submenu(&menu, "Settings").contains(&MenuRow::Check {
+                label: "Use concise notifications".into(),
+                action: MenuAction::ToggleConciseNotifications,
+                checked: concise,
+                enabled: true,
+            }));
+            assert_eq!(
+                core.settings.notify_handle().get().concise_notifications,
+                concise
+            );
+            assert_eq!(
+                menu.contains(&MenuRow::action(
+                    "Show usage summary",
+                    MenuAction::ShowStatus
+                )),
+                cfg!(target_os = "macos") && (show_forecast || concise)
+            );
+            core.activate(&MenuAction::ShowStatus);
+            assert_eq!(rx.try_recv(), Ok(Wake::ShowStatus));
+            assert_eq!(
+                core.settings.notify_handle().get().show_usage_forecast,
+                show_forecast
+            );
+        }
+    }
+
+    #[test]
     fn the_update_check_flag_starts_from_the_config() {
         for enabled in [true, false] {
             let settings = Settings::new(
@@ -3439,6 +4011,8 @@ mod tests {
                 on_reset: true,
                 weekly: true,
                 models: true,
+                show_usage_forecast: false,
+                concise_notifications: false,
             }
         );
 
@@ -3447,6 +4021,8 @@ mod tests {
             on_reset: false,
             weekly: false,
             models: true,
+            show_usage_forecast: true,
+            concise_notifications: true,
         };
         settings.notify.set(changed.clone());
         assert_eq!(handle.get(), changed);
@@ -3635,7 +4211,7 @@ mod tests {
 
     #[test]
     fn with_two_profiles_the_tooltip_and_status_toast_cover_each() {
-        let tooltip = tooltip_text(&two_profiles(), ts(BASE));
+        let tooltip = tooltip_text(&two_profiles(), ts(BASE), false);
         assert!(
             tooltip.starts_with("● Profile: default\nSession: 42%"),
             "{tooltip}"
@@ -3644,9 +4220,22 @@ mod tests {
             tooltip.contains("\n\n○ Profile: work\nSession: 80%"),
             "{tooltip}"
         );
-        let status = status_message(&two_profiles(), ts(BASE));
+        let status = status_message(&two_profiles(), ts(BASE), &summary_prefs(false, false));
         assert!(status.starts_with("default: You've used 42%"), "{status}");
         assert!(status.contains("\nwork: You've used 80%"), "{status}");
+
+        let mut profiles = two_profiles();
+        profiles.profiles[0].snapshot.weekly = Some(metric(Some(0.0), Some(BASE + 86400)));
+        profiles.profiles[1].snapshot.session = Some(metric(Some(99.0), Some(BASE + 4 * 3600)));
+        let status = status_message(&profiles, ts(BASE), &summary_prefs(true, true));
+        let tooltip = tooltip_text(&profiles, ts(BASE), true);
+        let (first, second) = tooltip.split_once("\n\n").unwrap();
+        assert!(first.contains("Weekly quota should last until reset"));
+        assert!(second.contains("Session may run out in under 1 min"));
+        assert_eq!(
+            status,
+            "default: Session: 42%.\nWeekly: 0%, resets in 24h.\nwork: Session: 99%, resets in 4h.\nWeekly: 61%.\ndefault: Weekly: on pace.\nwork: Session left: under 1m."
+        );
     }
 
     #[test]
@@ -3703,6 +4292,8 @@ mod tests {
             on_reset: true,
             weekly: true,
             models: true,
+            show_usage_forecast: false,
+            concise_notifications: false,
         }
     }
 
@@ -3985,6 +4576,8 @@ mod tests {
                 "---",
                 "Check for updates",
                 "Refresh usage via Claude CLI",
+                "Show usage forecast",
+                "Use concise notifications",
             ]
         );
     }

@@ -48,6 +48,7 @@ pub struct RateLimits {
 pub struct UsageSnapshot {
     pub session: Option<Metric>,
     pub weekly: Option<Metric>,
+    pub session_fetched_at: Option<jiff::Timestamp>,
     pub weekly_fetched_at: Option<jiff::Timestamp>,
     /// Per-model weekly buckets, carried only by the app cache or CLI report.
     pub scoped: Vec<crate::appcache::ScopedMetric>,
@@ -352,6 +353,7 @@ pub fn fake_snapshot(
                 }]
             })
             .unwrap_or_default(),
+        session_fetched_at: written_at,
         weekly_fetched_at: written_at,
         scoped_fetched_at: written_at,
         written_at,
@@ -506,26 +508,18 @@ pub fn merge_snapshot(
         (Some(_), None) => true,
         (None, _) => false,
     };
-    // A winner that reports a weekly window but no session one is saying the
-    // account has no 5-hour limit, so the loser's session must not fill in:
-    // it would be an older reading from before the limit went away.
-    let pick_session = |winner: Option<Metric>, winner_weekly: bool, loser: Option<Metric>| {
-        if winner.is_none() && winner_weekly {
-            None
-        } else {
-            winner.or(loser)
-        }
-    };
-    let (session, written_at) = if app_newer {
-        (
-            pick_session(app.session, app.weekly.is_some(), hook.session),
-            app.fetched_at,
-        )
+    let written_at = hook.written_at.max(app.fetched_at);
+    // A weekly-only reading means the account has no session limit.
+    // Only an empty reading can inherit a session from an older source.
+    let use_app_session = if app_newer {
+        app.session.is_some() || app.weekly.is_some()
     } else {
-        (
-            pick_session(hook.session, hook.weekly.is_some(), app.session),
-            hook.written_at.or(app.fetched_at),
-        )
+        hook.session.is_none() && hook.weekly.is_none()
+    };
+    let (session, session_fetched_at) = if use_app_session {
+        (app.session, app.fetched_at)
+    } else {
+        (hook.session, hook.session_fetched_at)
     };
     let (weekly, weekly_fetched_at) =
         if app.weekly.is_some() && (app_newer || hook.weekly.is_none()) {
@@ -546,6 +540,7 @@ pub fn merge_snapshot(
     };
 
     UsageSnapshot {
+        session_fetched_at: session.as_ref().and(session_fetched_at),
         session,
         weekly,
         weekly_fetched_at,
@@ -583,6 +578,7 @@ pub fn snapshot_from(
         return UsageSnapshot::missing();
     };
     UsageSnapshot {
+        session_fetched_at: limits.session.as_ref().and(written_at),
         session: limits.session,
         weekly_fetched_at: limits.weekly.as_ref().and(written_at),
         weekly: limits.weekly,

@@ -133,7 +133,7 @@
     background: var(--band);
     color: var(--on-band);
     transition: background-color 600ms ease, color 600ms ease;
-    padding: clamp(40px, 7vh, 88px) var(--gutter) clamp(48px, 8vh, 96px);
+    padding: 14px var(--gutter) clamp(1rem, 8svh - 2.6rem, 5rem);
     min-height: calc(100svh - 34px);
     display: grid;
     grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
@@ -250,7 +250,6 @@
     gap: 22px;
   }
   .gauge {
-    width: min(100%, 34rem, 46svh);
     aspect-ratio: 1;
     touch-action: none;
     user-select: none;
@@ -338,9 +337,6 @@
 
   /* The worded summary the tray shows when you click its icon. */
   .toast-wrap {
-    position: absolute;
-    top: 14px;
-    right: var(--gutter);
     display: flex;
     align-items: flex-start;
     gap: 6px;
@@ -360,7 +356,7 @@
   .callout .down { display: none; }
   .callout path { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
   .toast {
-    width: min(23rem, calc(100vw - 2 * var(--gutter)));
+    width: min(25rem, calc(100vw - 2 * var(--gutter)));
     display: grid;
     grid-template-columns: 36px 1fr;
     gap: 2px 12px;
@@ -376,7 +372,7 @@
   .toast[hidden] { display: none; }
   .toast img { grid-row: span 2; width: 36px; height: 36px; }
   .toast strong { font-weight: 650; }
-  .toast p { margin: 0; color: #D4D7D8; }
+  .toast p { margin: 0; color: #D4D7D8; white-space: pre-line; text-wrap: balance; }
   .toast.pop { animation: pop 260ms cubic-bezier(.2, .9, .3, 1.25); }
   @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(0.96); } }
 
@@ -570,8 +566,8 @@
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12) inset, 0 12px 32px rgba(0, 0, 0, 0.35);
   }
   .menu.main { z-index: 1; }
-  .menu.settings { z-index: 2; margin: 99px -6px 0 0; }
-  .menu.notifications { z-index: 3; margin: 132px -6px 0 0; }
+  .menu.settings { z-index: 2; margin: 143px -6px 0 0; }
+  .menu.notifications { z-index: 3; margin: 176px -6px 0 0; }
   .menu li { display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 10px; border-radius: 5px; white-space: nowrap; }
   .menu li.sep { height: 1px; margin: 5px 10px; padding: 0; border-radius: 0; background: rgba(255, 255, 255, 0.12); }
   .menu li.info, .menu li.head { color: rgba(235, 235, 240, 0.45); }
@@ -646,18 +642,51 @@
   }
   footer .who { margin-right: auto; }
 
-  /* Narrower desktops: the headline reaches under the notification, so the hero
-     content starts below it and the callout gets the strip to itself. */
-  @media (min-width: 861px) and (max-width: 1299px) {
-    .hero { padding-top: 176px; align-items: start; }
+  @media (width > 860px) {
+    .hero {
+      grid-template-rows: minmax(11rem, auto) 1fr;
+      row-gap: 0;
+    }
+    .copy-col { grid-row: 1 / 3; }
+    .toast-wrap {
+      grid-area: 1 / 2;
+      place-self: start end;
+      width: max-content;
+    }
+    .stage {
+      --gauge-limit: min(34rem, 42vw);
+      height: 100%;
+      min-height: min-content;
+      max-height: calc(var(--gauge-limit) + 20rem);
+      grid-template-rows: minmax(12.5rem, 1fr) auto auto;
+      gap: clamp(10px, 5svh - 27px, 22px);
+    }
+    .gauge {
+      contain: size;
+      height: 100%;
+      max-height: var(--gauge-limit);
+      align-self: end;
+    }
+  }
+
+  /* The callout extends into the headline column on narrow desktops. */
+  @media (width > 860px) and (width < 1400px) {
+    .copy-col { padding-top: 5rem; }
+    .callout { margin-top: 8px; }
+    .callout svg { margin-top: 0; }
+  }
+  @media (width > 860px) and (max-height: 800px) {
+    .controls { row-gap: 4px; }
+    .controls .hint, .switch { margin: 0; }
+    .lede, .headline { margin-bottom: 16px; }
   }
 
   /* ---------- Small screens ---------- */
   @media (max-width: 860px) {
-    .hero { grid-template-columns: minmax(0, 1fr); min-height: 0; padding-top: 32px; }
+    .hero { grid-template-columns: minmax(0, 1fr); min-height: 0; padding-block: 32px clamp(48px, 8vh, 96px); }
     .gauge { width: min(78vw, 22rem); }
     .headline { margin-bottom: 18px; }
-    .toast-wrap { position: static; flex-direction: column; gap: 14px; }
+    .toast-wrap { flex-direction: column; gap: 14px; }
     .callout { margin: 0; text-align: left; }
     .callout span { max-width: none; }
     .callout .side { display: none; }
@@ -729,6 +758,16 @@
       <label for="weekly" id="weeklyLabel">Weekly, the ring</label>
       <input type="range" id="weekly" min="0" max="100" value="32" style="--thumb: var(--week, var(--green))">
       <output for="weekly" id="weeklyOut">32%</output>
+      <label class="switch">
+        <input type="checkbox" id="showForecast" role="switch" checked>
+        <span class="track" aria-hidden="true"></span>
+        <span>Show usage forecast</span>
+      </label>
+      <label class="switch">
+        <input type="checkbox" id="conciseNotifications" role="switch">
+        <span class="track" aria-hidden="true"></span>
+        <span>Use concise notifications</span>
+      </label>
     </div>
   </div>
 
@@ -747,7 +786,7 @@
     <div class="toast pop" id="toast" role="status">
       <img src="icon.png" alt="">
       <strong>Claude Usage Tray</strong>
-      <p id="summary">You've used 32% of your weekly limit (resets in 2 d).</p>
+      <p id="summary">You've used 32% of your weekly limit (resets in 2 d). At this pace, your weekly quota should last until reset.</p>
     </div>
   </div>
 </section>
@@ -761,6 +800,8 @@
         <li><a href="#settings">Color or monochrome</a><span>Use the colored gauge, or a monochrome one that matches a light or dark panel, picked automatically or by hand.</span></li>
         <li><span class="title"><a href="#linux">Linux</a> and <a href="#macos">macOS</a></span><span>Developed on Linux and tested on GNOME and KDE Plasma, with a signed and notarized Mac app. Builds for Intel/AMD and ARM.</span></li>
         <li><a href="#settings">Alerts before you hit a limit</a><span>Notifications at 50, 75, 90, 99 and 100% for the session, the week and each model, plus one when your quota resets.</span></li>
+        <li><a href="#settings">Will your quota last?</a><span>Turn on the usage forecast to see when you might hit your weekly or 5-hour limit if you keep using Claude at the same pace.</span></li>
+        <li><a href="#settings">Shorter notifications</a><span>Turn on <strong>Use concise notifications</strong> in Settings for one line per limit. If you show forecasts, those get shorter too.</span></li>
         <li><a href="#why">Light and self-contained</a><span>A download of about 2 MB that uses about 4 MB of memory on Linux, with nothing else to install.</span></li>
         <li><a href="#privacy">Never touches your login</a><span>It reads what Claude Code already writes on your machine. No credentials, no cookies, no API calls of its own.</span></li>
         <li><a href="#settings">Per-model limits</a><span>Models with their own weekly limit get their own row in the menu, with their own reset time.</span></li>
@@ -933,9 +974,12 @@
           <li class="info"><span>Session: 19% · resets in 1 h</span></li>
           <li class="info"><span>Weekly: 67% · resets in 3 d</span></li>
           <li class="info"><span>Fable weekly: 6% · resets in 3 d · as of 8 h ago</span></li>
+          <li class="info"><span>Session should last until reset</span></li>
+          <li class="info"><span>Weekly quota may run out in ~1 d 23 h</span></li>
           <li class="info"><span>Updated by Claude Code CLI 2 min ago</span></li>
           <li class="sep" role="separator"></li>
           <li class="sub active"><span>Settings</span></li>
+          <li><span>Show usage summary</span></li>
           <li><span>Check for new data</span></li>
           <li><span>Quit</span></li>
         </ul>
@@ -958,6 +1002,8 @@
           <li class="sep" role="separator"></li>
           <li><span class="check"><span class="visually-hidden">On:</span></span><span>Check for updates</span></li>
           <li><span class="check"><span class="visually-hidden">On:</span></span><span>Refresh usage via Claude CLI</span></li>
+          <li><span class="check"><span class="visually-hidden">On:</span></span><span>Show usage forecast</span></li>
+          <li><span class="check off"><span class="visually-hidden">Off:</span></span><span>Use concise notifications</span></li>
         </ul>
         <ul class="menu notifications" aria-label="Notifications">
           <li><span class="check"><span class="visually-hidden">On:</span></span><span>At 50%</span></li>
@@ -973,6 +1019,8 @@
         </ul>
       </div>
       <p class="fine-print">Shown on macOS. On Linux, the menu follows your desktop's style.</p>
+      <p>Left-click the icon on Linux to see your usage summary. On macOS, turn on <strong>Show usage forecast</strong> or <strong>Use concise notifications</strong>, then choose <strong>Show usage summary</strong> from the menu.</p>
+      <p>Both settings are off by default in the app. The demo starts with the forecast on. It estimates when you might run out based on your average pace since each limit last reset.</p>
       <p>Use more than one Claude Code profile, like <code>~/.claude-work</code>? The tray finds them all and gives each its own section in the menu. You choose which one the icon follows.</p>
     </div>
   </section>
@@ -988,6 +1036,16 @@
         <summary>Where did the session row and the dot go?</summary>
         <p>Some accounts don't have a 5-hour limit, only a weekly one. For those, Claude Code reports the weekly window and leaves the 5-hour one out. The tray takes that to mean there's no session limit, not that data is missing: the arc shows your weekly usage, the center dot goes away because it would repeat the arc, and the menu starts at the Weekly row. Session alerts stay quiet and weekly alerts still fire.</p>
         <p>If your account gets a 5-hour limit again, the session row, the arc and the dot come back on their own the next time Claude Code reports.</p>
+      </details>
+      <details>
+        <summary>How do I make usage notifications shorter?</summary>
+        <p>Open <strong>Settings</strong> and turn on <strong>Use concise notifications</strong>. Each limit gets a short line like “Weekly: 88%, resets in 2d.” The tray uses full sentences by default on every desktop and only switches formats when you ask.</p>
+        <p>This works with or without <strong>Show usage forecast</strong>. If it's on, estimates are shorter too. Threshold alerts stay the same.</p>
+      </details>
+      <details>
+        <summary>How do I see the full usage summary?</summary>
+        <p>The tray sends the full summary, with usage and reset times first. If you turn on <strong>Show usage forecast</strong>, the estimates come last.</p>
+        <p>GNOME shows a quick preview. Hover over the banner to read more. On KDE Plasma, you can scroll through a long notification. On any desktop, including macOS, open the tray menu to see your usage, reset times and any available forecasts.</p>
       </details>
       <details>
         <summary>What happens when I click "Check for new data"?</summary>
@@ -1108,6 +1166,8 @@
   var weeklyOut = document.getElementById("weeklyOut");
   var trayGauge = document.getElementById("trayGauge");
   var themeColor = document.querySelector('meta[name="theme-color"]');
+  var forecastInput = document.getElementById("showForecast");
+  var conciseInput = document.getElementById("conciseNotifications");
   var hasSessionInput = document.getElementById("hasSession");
   var weeklyLabel = document.getElementById("weeklyLabel");
   var sessionRows = document.querySelectorAll(".session-row");
@@ -1125,6 +1185,55 @@
   function setRing(p) {
     if (hasSession) session = p;
     else weekly = p;
+  }
+
+  function forecastTime(minutes, concise) {
+    if (!minutes) return concise ? "under 1m" : "under a minute";
+    var parts = [];
+    function add(n, unit) {
+      if (!n) return;
+      if (concise) parts.push(n + unit[0]);
+      else parts.push(n + " " + unit + (n === 1 ? "" : "s"));
+    }
+    var days = Math.floor(minutes / 1440);
+    add(days, "day");
+    add(Math.floor(minutes / 60) % 24, "hour");
+    if (!days) add(minutes % 60, "minute");
+    return (concise ? "~" : "about ") + parts.join(concise ? "" : " and ");
+  }
+
+  function appendForecast(lines, session, weekly, concise) {
+    if (!concise && hasSession && session >= 100 && weekly >= 100) {
+      lines.push("You’ve reached your session and weekly limits.");
+      return;
+    }
+    var risks = [], safe = [], compact = [];
+    function estimate(label, used, windowHours, remainingHours) {
+      var name = label.toLowerCase();
+      if (used >= 100) {
+        lines.push(concise ? label + " limit reached." : "You’ve reached your " + name + " limit.");
+        return;
+      }
+      var elapsed = windowHours - remainingHours;
+      if (used * windowHours <= elapsed * 100) {
+        if (concise) compact.push(label + ": on pace.");
+        else safe.push("your " + name + " quota should last until reset");
+        return;
+      }
+      var time = forecastTime(Math.floor(elapsed * 60 * (100 - used) / used), concise);
+      if (concise) compact.push(label + " left: " + time + ".");
+      else risks.push("your " + name + " limit in " + time);
+    }
+    if (hasSession) estimate("Session", session, 5, 3);
+    estimate("Weekly", weekly, 7 * 24, 2 * 24);
+    if (concise) {
+      lines.push.apply(lines, compact);
+    } else if (risks.length || safe.length) {
+      var pace = risks.length ? "you’ll reach " + risks.join(" and ") : "";
+      if (safe.length === 2) pace = "both quotas should last until reset";
+      else if (safe.length) pace += (pace ? ", but " : "") + safe[0];
+      lines.push("At this pace, " + pace + ".");
+    }
   }
 
   function render() {
@@ -1159,13 +1268,24 @@
     sessionOut.textContent = s + "%";
     weeklyInput.value = w;
     weeklyOut.textContent = w + "%";
-    summary.textContent = hasSession
-      ? "You've used " + s + "% of your 5-hour session (resets in 3 h) and " +
-        w + "% of your weekly limit (resets in 2 d)."
-      : "You've used " + w + "% of your weekly limit (resets in 2 d).";
+    var concise = conciseInput.checked;
+    var lines = [];
+    if (concise) {
+      if (hasSession) lines.push("Session: " + s + "%, resets in 3h.");
+      lines.push("Weekly: " + w + "%, resets in 2d.");
+    } else {
+      lines.push(hasSession
+        ? "You've used " + s + "% of your 5-hour session (resets in 3 h) and " +
+          w + "% of your weekly limit (resets in 2 d)."
+        : "You've used " + w + "% of your weekly limit (resets in 2 d).");
+    }
+    if (forecastInput.checked) appendForecast(lines, s, w, concise);
+    summary.textContent = lines.join(concise ? "\n" : " ");
     trayGauge.innerHTML = iconSVG({ session: s, weekly: w, noSession: !hasSession });
   }
 
+  forecastInput.addEventListener("change", render);
+  conciseInput.addEventListener("change", render);
   hasSessionInput.addEventListener("change", function () {
     stopIntro();
     hasSession = hasSessionInput.checked;
